@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kitespace.dev/schemas/v1/radar.schema.json",
+  "title": "KiteSpace Level 0 Peer Radar",
+  "type": "object",
+  "required": ["latestSeq", "estimatedTokens", "truncated", "peers"],
+  "properties": {
+    "latestSeq": { "type": "integer", "minimum": 0 },
+    "estimatedTokens": { "type": "integer", "minimum": 0 },
+    "truncated": { "type": "boolean" },
+    "compactText": { "type": "string" },
+    "peers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["txId", "agentId", "intent", "state", "claims", "touchedCount", "topPaths", "publicDeltas", "overlapWarning"],
+        "properties": {
+          "txId": { "type": "string" },
+          "agentId": { "type": "string" },
+          "role": { "type": ["string", "null"] },
+          "intent": { "type": "string" },
+          "state": { "type": "string" },
+          "claims": { "type": "array", "items": { "type": "string" } },
+          "touchedCount": { "type": "integer", "minimum": 0 },
+          "topPaths": { "type": "array", "items": { "type": "string" } },
+          "publicDeltas": { "type": "array", "items": { "type": "string" } },
+          "overlapWarning": { "type": "boolean" }
+        }
+      }
+    }
+  }
+}

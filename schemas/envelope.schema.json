@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kitespace.dev/schemas/v1/envelope.schema.json",
+  "title": "KiteSpace CLI JSON Envelope",
+  "type": "object",
+  "required": ["schemaVersion", "ok"],
+  "properties": {
+    "schemaVersion": { "type": "string", "const": "1.0" },
+    "ok": { "type": "boolean" },
+    "command": { "type": "string" },
+    "data": {},
+    "error": {
+      "type": "object",
+      "required": ["code", "message"],
+      "properties": {
+        "code": { "type": "string" },
+        "message": { "type": "string" },
+        "details": {}
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kitespace.dev/schemas/v1/overlap.schema.json",
+  "title": "KiteSpace Level 2 Overlap Guard Report",
+  "type": "object",
+  "required": ["txId", "severity", "pathOverlaps", "contractOverlaps", "baseDrift", "symbolConflicts"],
+  "properties": {
+    "txId": { "type": "string" },
+    "severity": { "type": "string", "enum": ["none", "advisory", "conflict_likely"] },
+    "pathOverlaps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["path", "peerTxId", "peerAgentId", "source"],
+        "properties": {
+          "path": { "type": "string" },
+          "peerTxId": { "type": "string" },
+          "peerAgentId": { "type": "string" },
+          "source": { "type": "string", "enum": ["claim", "touched"] }
+        }
+      }
+    },
+    "contractOverlaps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["target", "peerTxId", "peerAgentId", "reason"],
+        "properties": {
+          "target": { "type": "string" },
+          "peerTxId": { "type": "string" },
+          "peerAgentId": { "type": "string" },
+          "reason": { "type": "string" }
+        }
+      }
+    },
+    "baseDrift": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "symbolConflicts": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  }
+}

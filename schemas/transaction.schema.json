@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kitespace.dev/schemas/v1/transaction.schema.json",
+  "title": "KiteSpace Transaction Manifest",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "txId",
+    "agentId",
+    "intent",
+    "baseSha",
+    "targetRef",
+    "strategy",
+    "state",
+    "touchedFiles",
+    "publicDeltas",
+    "evidence",
+    "createdAt",
+    "updatedAt"
+  ],
+  "properties": {
+    "schemaVersion": { "type": "string", "const": "1.0" },
+    "txId": { "type": "string" },
+    "slotId": { "type": ["string", "null"] },
+    "workspacePath": { "type": ["string", "null"] },
+    "agentId": { "type": "string" },
+    "role": { "type": ["string", "null"] },
+    "intent": { "type": "string" },
+    "baseSha": { "type": "string" },
+    "targetRef": { "type": "string" },
+    "strategy": { "type": "string" },
+    "state": {
+      "type": "string",
+      "enum": ["active", "verifying", "landing", "landed", "aborted", "stale"]
+    },
+    "touchedFiles": { "type": "array", "items": { "type": "string" } },
+    "publicDeltas": { "type": "array", "items": { "type": "string" } },
+    "evidence": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["check", "exitCode", "verifiedAt"],
+        "properties": {
+          "check": { "type": "string" },
+          "command": { "type": ["string", "null"] },
+          "exitCode": { "type": "integer" },
+          "digest": { "type": ["string", "null"] },
+          "treeHash": { "type": ["string", "null"] },
+          "verifiedAt": { "type": "integer" }
+        }
+      }
+    },
+    "landedSha": { "type": ["string", "null"] },
+    "createdAt": { "type": "integer" },
+    "updatedAt": { "type": "integer" }
+  }
+}

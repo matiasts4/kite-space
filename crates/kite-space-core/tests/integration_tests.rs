@@ -1,0 +1,732 @@
+use kite_space_core::error::{ErrorCode, EXIT_CONFLICT, EXIT_UNSUPPORTED_ENV};
+use kite_space_core::exec::run_git;
+use kite_space_core::types::{
+    BeginRequest, ClaimKind, ClaimMode, DepsPolicy, InspectMode, LandMode, LandRequest,
+    OverlapSeverity, Strategy, TxState,
+};
+use kite_space_core::KiteSpaceEngine;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::thread;
+use tempfile::TempDir;
+
+fn init_repo() -> (TempDir, PathBuf) {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    assert!(run_git(&root, &["init", "-b", "main"]).unwrap().status.success());
+    assert!(run_git(&root, &["config", "user.email", "test@kitespace.dev"])
+        .unwrap()
+        .status
+        .success());
+    assert!(run_git(&root, &["config", "user.name", "KiteSpace Test"])
+        .unwrap()
+        .status
+        .success());
+
+    fs::write(root.join("README.md"), "base readme\n").unwrap();
+    fs::write(root.join("shared.txt"), "line1\nline2\n").unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/auth.rs"), "pub fn verify() -> bool {\n    true\n}\n").unwrap();
+    fs::create_dir_all(root.join("packages/a")).unwrap();
+    fs::write(root.join("packages/a/a.txt"), "pkg a\n").unwrap();
+    fs::create_dir_all(root.join("packages/b")).unwrap();
+    fs::write(root.join("packages/b/b.txt"), "pkg b\n").unwrap();
+
+    assert!(run_git(&root, &["add", "."]).unwrap().status.success());
+    assert!(run_git(&root, &["commit", "-m", "chore: initial commit"])
+        .unwrap()
+        .status
+        .success());
+    (dir, root)
+}
+
+fn git_show(root: &Path, spec: &str) -> String {
+    let out = run_git(root, &["show", spec]).unwrap();
+    assert!(
+        out.status.success(),
+        "git show {spec} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .replace("\r\n", "\n")
+}
+
+#[test]
+fn t1_probe_initializes_wal_and_detects_capabilities() {
+    let (_tmp, root) = init_repo();
+    fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+
+    let engine = KiteSpaceEngine::open(&root).expect("open engine");
+    assert_eq!(
+        engine.store().journal_mode().unwrap().to_ascii_lowercase(),
+        "wal"
+    );
+
+    let info = engine.probe().expect("probe");
+    assert!(info.available_strategies.contains(&Strategy::WarmPool));
+    assert!(info.available_strategies.contains(&Strategy::PlainWorktree));
+    assert!(info.available_strategies.contains(&info.recommended_strategy));
+    assert!(info.package_managers.contains(&"cargo".to_string()));
+    assert!(info.shared_cargo_target_dir.is_some());
+    assert_eq!(info.warm_slots, 0);
+    assert_eq!(info.active_transactions, 0);
+}
+
+#[test]
+fn t1_open_rejects_non_git_directory_with_exit_code_4() {
+    let tmp = TempDir::new().unwrap();
+    let err = KiteSpaceEngine::open(tmp.path()).expect_err("non-git dir must fail");
+    assert_eq!(err.code, ErrorCode::NotAGitRepo);
+    assert_eq!(err.exit_code(), EXIT_UNSUPPORTED_ENV);
+}
+
+#[test]
+fn t2_parallel_ref_commit_land_merges_cleanly_while_main_checkout_is_dirty() {
+    let (_tmp, root) = init_repo();
+    // Simulate user having uncommitted dirty edits in main checkout.
+    fs::write(root.join("README.md"), "user dirty edit\n").unwrap();
+
+    let engine = KiteSpaceEngine::open(&root).unwrap();
+
+    let a = engine
+        .begin(BeginRequest {
+            agent_id: "hunter-a".to_string(),
+            intent: "Add feature A".to_string(),
+            role: Some("hunter".to_string()),
+            base_ref: None,
+            target_ref: Some("refs/heads/kite-space/integration".to_string()),
+            scope: vec![],
+            strategy: Some(Strategy::PlainWorktree),
+            deps: DepsPolicy::None,
+        })
+        .unwrap();
+
+    let b = engine
+        .begin(BeginRequest {
+            agent_id: "hunter-b".to_string(),
+            intent: "Add feature B".to_string(),
+            role: Some("hunter".to_string()),
+            base_ref: None,
+            target_ref: Some("refs/heads/kite-space/integration".to_string()),
+            scope: vec![],
+            strategy: Some(Strategy::PlainWorktree),
+            deps: DepsPolicy::None,
+        })
+        .unwrap();
+
+    // Agent A edits a tracked file and creates an untracked file.
+    let wt_a = PathBuf::from(&a.workspace_path);
+    fs::write(wt_a.join("packages/a/a.txt"), "pkg a updated\n").unwrap();
+    fs::write(wt_a.join("new_from_a.txt"), "hello from A\n").unwrap();
+
+    // Agent B creates a disjoint file from the same base_sha.
+    let wt_b = PathBuf::from(&b.workspace_path);
+    fs::write(wt_b.join("new_from_b.txt"), "hello from B\n").unwrap();
+
+    let sync_a = engine.sync(&a.tx.tx_id, &[]).unwrap();
+    assert!(sync_a.touched_files.contains(&"packages/a/a.txt".to_string()));
+    assert!(sync_a.touched_files.contains(&"new_from_a.txt".to_string()));
+
+    engine
+        .verify(&a.tx.tx_id, "unit", 0, Some("cargo test".into()), None)
+        .unwrap();
+    engine
+        .verify(&b.tx.tx_id, "unit", 0, Some("cargo test".into()), None)
+        .unwrap();
+
+    let land_a = engine
+        .land(LandRequest {
+            tx_id: a.tx.tx_id.clone(),
+            target_ref: None,
+            mode: LandMode::RefCommit,
+            message: Some("feat: land A".to_string()),
+            require_evidence: true,
+            dry_run: false,
+            keep_slot: false,
+        })
+        .unwrap();
+    assert!(land_a.landed);
+    assert!(land_a.landed_sha.is_some());
+    assert!(land_a.manifest_ref.as_deref().unwrap().starts_with("refs/kite-space/tx/"));
+
+    let land_b = engine
+        .land(LandRequest {
+            tx_id: b.tx.tx_id.clone(),
+            target_ref: None,
+            mode: LandMode::RefCommit,
+            message: Some("feat: land B".to_string()),
+            require_evidence: true,
+            dry_run: false,
+            keep_slot: false,
+        })
+        .unwrap();
+    assert!(land_b.landed);
+    assert_ne!(land_a.landed_sha, land_b.landed_sha);
+
+    // Target branch contains BOTH A and B commits cleanly.
+    assert_eq!(
+        git_show(&root, "refs/heads/kite-space/integration:packages/a/a.txt"),
+        "pkg a updated\n"
+    );
+    assert_eq!(
+        git_show(&root, "refs/heads/kite-space/integration:new_from_a.txt"),
+        "hello from A\n"
+    );
+    assert_eq!(
+        git_show(&root, "refs/heads/kite-space/integration:new_from_b.txt"),
+        "hello from B\n"
+    );
+
+    // Immutable manifest blob exists in standard Git refs.
+    let manifest_raw = git_show(&root, land_a.manifest_ref.as_deref().unwrap());
+    let manifest_json: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
+    assert_eq!(manifest_json["txId"], a.tx.tx_id);
+
+    // Main checkout remained 100% untouched.
+    assert_eq!(
+        fs::read_to_string(root.join("README.md"))
+            .unwrap()
+            .replace("\r\n", "\n"),
+        "user dirty edit\n"
+    );
+    assert!(!root.join("new_from_a.txt").exists());
+    assert!(!root.join("new_from_b.txt").exists());
+}
+
+#[test]
+fn t2_conflicting_ref_commit_returns_exit_3_and_preserves_slot() {
+    let (_tmp, root) = init_repo();
+    let engine = KiteSpaceEngine::open(&root).unwrap();
+
+    let a = engine
+        .begin(BeginRequest {
+            agent_id: "a1".into(),
+            intent: "Edit shared A".into(),
+            role: None,
+            base_ref: None,
+            target_ref: Some("refs/heads/kite-space/integration".into()),
+            scope: vec![],
+            strategy: Some(Strategy::PlainWorktree),
+            deps: DepsPolicy::None,
+        })
+        .unwrap();
+    let b = engine
+        .begin(BeginRequest {
+            agent_id: "b1".into(),
+            intent: "Edit shared B".into(),
+            role: None,
+            base_ref: None,
+            target_ref: Some("refs/heads/kite-space/integration".into()),
+            scope: vec![],
+            strategy: Some(Strategy::PlainWorktree),
+            deps: DepsPolicy::None,
+        })
+        .unwrap();
+
+    fs::write(Path::new(&a.workspace_path).join("shared.txt"), "alpha\nline2\n").unwrap();
+    fs::write(Path::new(&b.workspace_path).join("shared.txt"), "beta\nline2\n").unwrap();
+
+    let land_a = engine
+        .land(LandRequest {
+            tx_id: a.tx.tx_id.clone(),
+            target_ref: None,
+            mode: LandMode::RefCommit,
+            message: Some("feat: alpha".into()),
+            require_evidence: false,
+            dry_run: false,
+            keep_slot: false,
+        })
+        .unwrap();
+    assert!(land_a.landed);
+
+    let err = engine
+        .land(LandRequest {
+            tx_id: b.tx.tx_id.clone(),
+            target_ref: None,
+            mode: LandMode::RefCommit,
+            message: Some("feat: beta".into()),
+            require_evidence: false,
+            dry_run: false,
+            keep_slot: false,
+        })
+        .expect_err("conflicting land must fail");
+    assert_eq!(err.code, ErrorCode::Conflict);
+    assert_eq!(err.exit_code(), EXIT_CONFLICT);
+    let details = err.details.expect("conflict details");
+    let conflicts = details["conflicts"].as_array().unwrap();
+    assert!(conflicts.iter().any(|v| v == "shared.txt"));
+
+    // B's slot & edits remain preserved and active.
+    assert!(Path::new(&b.workspace_path).join("shared.txt").is_file());
+    assert_eq!(
+        fs::read_to_string(Path::new(&b.workspace_path).join("shared.txt"))
+            .unwrap()
+            .replace("\r\n", "\n"),
+        "beta\nline2\n"
+    );
+    assert_eq!(engine.get_transaction(&b.tx.tx_id).unwrap().state, TxState::Active);
+}
+
+#[test]
+fn t2_require_evidence_and_abort_guards() {
+    let (_tmp, root) = init_repo();
+    let engine = KiteSpaceEngine::open(&root).unwrap();
+
+    let tx = engine
+        .begin(BeginRequest {
+            agent_id: "verifier".into(),
+            intent: "Test evidence guard".into(),
+            role: None,
+            base_ref: None,
+            target_ref: None,
+            scope: vec![],
+            strategy: Some(Strategy::WarmPool),
+            deps: DepsPolicy::None,
+        })
+        .unwrap();
+
+    fs::write(Path::new(&tx.workspace_path).join("README.md"), "modified\n").unwrap();
+
+    // Missing evidence must block when require_evidence=true.
+    let err = engine
+        .land(LandRequest {
+            tx_id: tx.tx.tx_id.clone(),
+            target_ref: None,
+            mode: LandMode::RefCommit,
+            message: None,
+            require_evidence: true,
+            dry_run: false,
+            keep_slot: false,
+        })
+        .expect_err("missing evidence must fail");
+    assert_eq!(err.code, ErrorCode::MissingEvidence);
+
+    // Abort without --discard-dirty must protect uncommitted changes.
+    let dirty_err = engine
+        .abort(&tx.tx.tx_id, false)
+        .expect_err("dirty abort without flag must fail");
+    assert_eq!(dirty_err.code, ErrorCode::DirtyTarget);
+
+    // Abort with --discard-dirty succeeds and recycles WarmPool slot.
+    let aborted = engine.abort(&tx.tx.tx_id, true).unwrap();
+    assert_eq!(aborted.state, TxState::Aborted);
+    assert!(aborted.slot_recycled);
+    assert_eq!(engine.pool_status().unwrap().warm, 1);
+}
+
+#[test]
+fn t3_peer_awareness_levels_0_1_2_security_and_wal_concurrency() {
+    let (_tmp, root) = init_repo();
+    let engine = KiteSpaceEngine::open(&root).unwrap();
+
+    let a = engine
+        .begin(BeginRequest {
+            agent_id: "agent-a".into(),
+            intent: "Update verify signature in auth".into(),
+            role: Some("backend".into()),
+            base_ref: None,
+            target_ref: Some("refs/heads/kite-space/integration".into()),
+            scope: vec![],
+            strategy: Some(Strategy::WarmPool),
+            deps: DepsPolicy::None,
+        })
+        .unwrap();
+    let b = engine
+        .begin(BeginRequest {
+            agent_id: "agent-b".into(),
+            intent: "Consume auth verify from handler".into(),
+            role: Some("frontend".into()),
+            base_ref: None,
+            target_ref: Some("refs/heads/kite-space/integration".into()),
+            scope: vec![],
+            strategy: Some(Strategy::WarmPool),
+            deps: DepsPolicy::None,
+        })
+        .unwrap();
+
+    let c1 = engine
+        .claim(
+            &a.tx.tx_id,
+            ClaimKind::Path,
+            "src/auth.rs",
+            ClaimMode::Write,
+            Some("signature change".into()),
+            None,
+        )
+        .unwrap();
+    engine
+        .claim(
+            &a.tx.tx_id,
+            ClaimKind::Symbol,
+            "AuthToken::verify",
+            ClaimMode::Contract,
+            None,
+            None,
+        )
+        .unwrap();
+    engine
+        .claim(
+            &b.tx.tx_id,
+            ClaimKind::Symbol,
+            "AuthToken::verify",
+            ClaimMode::ReadDep,
+            None,
+            None,
+        )
+        .unwrap();
+
+    fs::write(
+        Path::new(&a.workspace_path).join("src/auth.rs"),
+        "pub fn verify(strict: bool) -> bool {\n    strict\n}\n",
+    )
+    .unwrap();
+    engine
+        .sync(&a.tx.tx_id, &["pub fn AuthToken::verify(strict: bool) -> bool".into()])
+        .unwrap();
+
+    // Level 0: Ambient Radar stays within token budget and signals overlap.
+    let radar = engine.radar(Some(&b.tx.tx_id), None, Some(220)).unwrap();
+    assert_eq!(radar.peers.len(), 1);
+    assert_eq!(radar.peers[0].tx_id, a.tx.tx_id);
+    assert!(radar.peers[0].overlap_warning);
+    assert!(radar.estimated_tokens <= 220);
+
+    // Incremental radar after latest_seq returns 0 changed peers.
+    let radar_inc = engine
+        .radar(Some(&b.tx.tx_id), Some(radar.latest_seq), Some(220))
+        .unwrap();
+    assert!(radar_inc.peers.is_empty());
+
+    // Level 1: Read-only peer inspection works and blocks path traversal / .git access.
+    let summary = engine
+        .inspect(&a.tx.tx_id, InspectMode::Summary, Some(4096))
+        .unwrap();
+    assert!(summary.content.contains("src/auth.rs"));
+
+    let file_slice = engine
+        .inspect(
+            &a.tx.tx_id,
+            InspectMode::File {
+                path: "src/auth.rs".into(),
+                start_line: Some(1),
+                end_line: Some(2),
+            },
+            Some(4096),
+        )
+        .unwrap();
+    assert!(file_slice.content.contains("1: pub fn verify(strict: bool) -> bool {"));
+
+    let trav = engine
+        .inspect(
+            &a.tx.tx_id,
+            InspectMode::File {
+                path: "../README.md".into(),
+                start_line: None,
+                end_line: None,
+            },
+            None,
+        )
+        .expect_err("path traversal must be blocked");
+    assert_eq!(trav.code, ErrorCode::PathRejected);
+
+    let git_meta = engine
+        .inspect(
+            &a.tx.tx_id,
+            InspectMode::File {
+                path: ".git/HEAD".into(),
+                start_line: None,
+                end_line: None,
+            },
+            None,
+        )
+        .expect_err(".git access must be blocked");
+    assert_eq!(git_meta.code, ErrorCode::PathRejected);
+
+    // Level 2: Overlap guard catches path overlap + contract overlap.
+    let overlap = engine
+        .check_overlap(&b.tx.tx_id, &["src/auth.rs".into()], true)
+        .unwrap();
+    assert_eq!(overlap.severity, OverlapSeverity::ConflictLikely);
+    assert!(!overlap.path_overlaps.is_empty());
+    assert!(!overlap.contract_overlaps.is_empty());
+
+    // Unclaim works cleanly.
+    assert!(engine.unclaim(&a.tx.tx_id, &c1.claim_id).unwrap());
+
+    // After A lands, B detects base_drift on src/auth.rs.
+    engine
+        .land(LandRequest {
+            tx_id: a.tx.tx_id.clone(),
+            target_ref: None,
+            mode: LandMode::RefCommit,
+            message: Some("feat(auth): strict flag".into()),
+            require_evidence: false,
+            dry_run: false,
+            keep_slot: false,
+        })
+        .unwrap();
+    let drift_report = engine
+        .check_overlap(&b.tx.tx_id, &["src/auth.rs".into()], true)
+        .unwrap();
+    assert_eq!(drift_report.severity, OverlapSeverity::ConflictLikely);
+    assert!(drift_report.base_drift.contains(&"src/auth.rs".to_string()));
+
+    // Multi-thread SQLite WAL stress: concurrent claims + radar + overlap without deadlocks.
+    let mut handles = Vec::new();
+    for idx in 0..6 {
+        let root_clone = root.clone();
+        let tx_b = b.tx.tx_id.clone();
+        handles.push(thread::spawn(move || {
+            let eng = KiteSpaceEngine::open(&root_clone).unwrap();
+            let clm = eng
+                .claim(
+                    &tx_b,
+                    ClaimKind::Path,
+                    &format!("src/mod_{idx}.rs"),
+                    ClaimMode::Write,
+                    None,
+                    None,
+                )
+                .unwrap();
+            let _ = eng.radar(None, None, Some(250)).unwrap();
+            let _ = eng.check_overlap(&tx_b, &[], false).unwrap();
+            assert!(eng.unclaim(&tx_b, &clm.claim_id).unwrap());
+        }));
+    }
+    for h in handles {
+        h.join().expect("worker thread must not panic");
+    }
+}
+
+#[test]
+fn t4_warm_pool_recycling_sparse_checkout_and_safe_deps() {
+    let (_tmp, root) = init_repo();
+    // Create main repo node_modules to verify readonly junction isolation & auto safety.
+    fs::create_dir_all(root.join("node_modules/demo-pkg")).unwrap();
+    fs::write(
+        root.join("node_modules/demo-pkg/index.js"),
+        "module.exports = 'original';\n",
+    )
+    .unwrap();
+
+    let engine = KiteSpaceEngine::open(&root).unwrap();
+
+    // 1. Pre-warm 1 slot, lease it, land, and confirm recycling reuses exact same slot_id.
+    let warmed = engine.pool_warm(1).unwrap();
+    assert_eq!(warmed.len(), 1);
+    let warm_id = warmed[0].slot_id.clone();
+
+    let first = engine
+        .begin(BeginRequest {
+            agent_id: "pool-1".into(),
+            intent: "First pooled tx".into(),
+            role: None,
+            base_ref: None,
+            target_ref: Some("refs/heads/kite-space/integration".into()),
+            scope: vec![],
+            strategy: Some(Strategy::WarmPool),
+            deps: DepsPolicy::Auto,
+        })
+        .unwrap();
+    assert!(first.reused_warm_slot);
+    assert_eq!(first.tx.slot_id.as_deref(), Some(warm_id.as_str()));
+    // Under Auto on NTFS/ext4 without pnpm/bun cache, main node_modules must NOT be blindly junctioned.
+    assert!(!Path::new(&first.workspace_path).join("node_modules").exists());
+
+    fs::write(Path::new(&first.workspace_path).join("pooled.txt"), "run 1\n").unwrap();
+    let land1 = engine
+        .land(LandRequest {
+            tx_id: first.tx.tx_id.clone(),
+            target_ref: None,
+            mode: LandMode::RefCommit,
+            message: Some("feat: pooled 1".into()),
+            require_evidence: false,
+            dry_run: false,
+            keep_slot: false,
+        })
+        .unwrap();
+    assert!(land1.slot_recycled);
+
+    let second = engine
+        .begin(BeginRequest {
+            agent_id: "pool-2".into(),
+            intent: "Second pooled tx".into(),
+            role: None,
+            base_ref: None,
+            target_ref: Some("refs/heads/kite-space/integration".into()),
+            scope: vec![],
+            strategy: Some(Strategy::WarmPool),
+            deps: DepsPolicy::Readonly,
+        })
+        .unwrap();
+    assert!(second.reused_warm_slot);
+    assert_eq!(second.tx.slot_id.as_deref(), Some(warm_id.as_str()));
+    // Under explicit Readonly policy, junction exposes node_modules without staging it into Git!
+    assert!(Path::new(&second.workspace_path)
+        .join("node_modules/demo-pkg/index.js")
+        .is_file());
+    fs::write(Path::new(&second.workspace_path).join("pooled2.txt"), "run 2\n").unwrap();
+    let land2 = engine
+        .land(LandRequest {
+            tx_id: second.tx.tx_id.clone(),
+            target_ref: None,
+            mode: LandMode::RefCommit,
+            message: Some("feat: pooled 2".into()),
+            require_evidence: false,
+            dry_run: false,
+            keep_slot: false,
+        })
+        .unwrap();
+    assert!(land2.landed);
+    assert!(!land2
+        .files_changed
+        .iter()
+        .any(|p| p.starts_with("node_modules")));
+    // Main repo node_modules remains 100% intact even after slot teardown/recycling.
+    assert_eq!(
+        fs::read_to_string(root.join("node_modules/demo-pkg/index.js"))
+            .unwrap()
+            .replace("\r\n", "\n"),
+        "module.exports = 'original';\n"
+    );
+
+    // 2. Sparse-checkout slot must only materialize requested scope AND landing MUST preserve out-of-cone files!
+    let sparse = engine
+        .begin(BeginRequest {
+            agent_id: "sparse-1".into(),
+            intent: "Edit only packages/a".into(),
+            role: None,
+            base_ref: None,
+            target_ref: Some("refs/heads/kite-space/sparse-test".into()),
+            scope: vec!["packages/a".into()],
+            strategy: Some(Strategy::PlainWorktree),
+            deps: DepsPolicy::None,
+        })
+        .unwrap();
+    let sparse_wt = PathBuf::from(&sparse.workspace_path);
+    assert!(sparse_wt.join("packages/a/a.txt").is_file());
+    assert!(
+        !sparse_wt.join("packages/b/b.txt").exists(),
+        "out-of-cone file should not be materialized in sparse slot"
+    );
+    fs::write(sparse_wt.join("packages/a/a.txt"), "pkg a sparse edit\n").unwrap();
+
+    let sparse_land = engine
+        .land(LandRequest {
+            tx_id: sparse.tx.tx_id.clone(),
+            target_ref: None,
+            mode: LandMode::RefCommit,
+            message: Some("feat(a): sparse edit".into()),
+            require_evidence: false,
+            dry_run: false,
+            keep_slot: false,
+        })
+        .unwrap();
+    assert!(sparse_land.landed);
+    assert_eq!(sparse_land.files_changed, vec!["packages/a/a.txt"]);
+    assert_eq!(
+        git_show(&root, "refs/heads/kite-space/sparse-test:packages/a/a.txt"),
+        "pkg a sparse edit\n"
+    );
+    // Critical invariant: packages/b/b.txt was NOT deleted by landing a sparse-checkout slot!
+    assert_eq!(
+        git_show(&root, "refs/heads/kite-space/sparse-test:packages/b/b.txt"),
+        "pkg b\n"
+    );
+}
+
+#[test]
+fn t5_apply_working_tree_mode_and_cow_fallback() {
+    let (_tmp, root) = init_repo();
+    let engine = KiteSpaceEngine::open(&root).unwrap();
+
+    // Requesting CowReflink on NTFS/ext4 gracefully falls back without error.
+    let tx_clean = engine
+        .begin(BeginRequest {
+            agent_id: "wt-apply-1".into(),
+            intent: "Apply into main working tree".into(),
+            role: None,
+            base_ref: None,
+            target_ref: None,
+            scope: vec![],
+            strategy: Some(Strategy::CowReflink),
+            deps: DepsPolicy::None,
+        })
+        .unwrap();
+    fs::write(
+        Path::new(&tx_clean.workspace_path).join("README.md"),
+        "base readme\napplied line\n",
+    )
+    .unwrap();
+    fs::write(
+        Path::new(&tx_clean.workspace_path).join("applied_new.txt"),
+        "new file via apply\n",
+    )
+    .unwrap();
+
+    let outcome = engine
+        .land(LandRequest {
+            tx_id: tx_clean.tx.tx_id.clone(),
+            target_ref: None,
+            mode: LandMode::ApplyWorkingTree,
+            message: None,
+            require_evidence: false,
+            dry_run: false,
+            keep_slot: false,
+        })
+        .unwrap();
+    assert!(outcome.landed);
+    assert_eq!(
+        fs::read_to_string(root.join("README.md"))
+            .unwrap()
+            .replace("\r\n", "\n"),
+        "base readme\napplied line\n"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("applied_new.txt"))
+            .unwrap()
+            .replace("\r\n", "\n"),
+        "new file via apply\n"
+    );
+
+    // Working-tree conflict must fail with exit 3 and leave both main and slot intact.
+    let tx_conflict = engine
+        .begin(BeginRequest {
+            agent_id: "wt-apply-2".into(),
+            intent: "Conflicting apply".into(),
+            role: None,
+            base_ref: None,
+            target_ref: None,
+            scope: vec![],
+            strategy: Some(Strategy::PlainWorktree),
+            deps: DepsPolicy::None,
+        })
+        .unwrap();
+    fs::write(root.join("shared.txt"), "main conflicting line\nline2\n").unwrap();
+    fs::write(
+        Path::new(&tx_conflict.workspace_path).join("shared.txt"),
+        "worker conflicting line\nline2\n",
+    )
+    .unwrap();
+
+    let err = engine
+        .land(LandRequest {
+            tx_id: tx_conflict.tx.tx_id.clone(),
+            target_ref: None,
+            mode: LandMode::ApplyWorkingTree,
+            message: None,
+            require_evidence: false,
+            dry_run: false,
+            keep_slot: false,
+        })
+        .expect_err("working-tree conflict must fail");
+    assert_eq!(err.code, ErrorCode::Conflict);
+    assert_eq!(err.exit_code(), EXIT_CONFLICT);
+    assert!(Path::new(&tx_conflict.workspace_path).join("shared.txt").is_file());
+    assert_eq!(
+        fs::read_to_string(root.join("shared.txt"))
+            .unwrap()
+            .replace("\r\n", "\n"),
+        "main conflicting line\nline2\n"
+    );
+}

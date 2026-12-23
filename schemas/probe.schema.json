@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kitespace.dev/schemas/v1/probe.schema.json",
+  "title": "KiteSpace Probe Response",
+  "type": "object",
+  "required": [
+    "repoRoot",
+    "gitCommonDir",
+    "stateDir",
+    "os",
+    "filesystem",
+    "gitVersion",
+    "recommendedStrategy",
+    "availableStrategies",
+    "packageManagers",
+    "warmSlots",
+    "activeTransactions"
+  ],
+  "properties": {
+    "repoRoot": { "type": "string" },
+    "gitCommonDir": { "type": "string" },
+    "stateDir": { "type": "string" },
+    "os": { "type": "string" },
+    "filesystem": { "type": "string" },
+    "gitVersion": { "type": "string" },
+    "recommendedStrategy": {
+      "type": "string",
+      "enum": ["cow-reflink", "overlayfs", "warm-pool", "plain-worktree"]
+    },
+    "availableStrategies": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": ["cow-reflink", "overlayfs", "warm-pool", "plain-worktree"]
+      }
+    },
+    "packageManagers": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "sharedCargoTargetDir": { "type": ["string", "null"] },
+    "warmSlots": { "type": "integer", "minimum": 0 },
+    "activeTransactions": { "type": "integer", "minimum": 0 }
+  },
+  "additionalProperties": false
+}
