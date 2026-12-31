@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub const SCHEMA_VERSION: &str = "1.0";
+pub const DB_SCHEMA_VERSION: &str = "2.0";
 pub const DEFAULT_INTEGRATION_REF: &str = "refs/heads/kite-space/integration";
 pub const DEFAULT_RADAR_MAX_TOKENS: usize = 250;
 pub const DEFAULT_INSPECT_MAX_BYTES: usize = 16 * 1024;
@@ -91,6 +92,7 @@ pub enum TxState {
     Active,
     Verifying,
     Landing,
+    Parked,
     Landed,
     Aborted,
     Stale,
@@ -102,6 +104,7 @@ impl TxState {
             Self::Active => "active",
             Self::Verifying => "verifying",
             Self::Landing => "landing",
+            Self::Parked => "parked",
             Self::Landed => "landed",
             Self::Aborted => "aborted",
             Self::Stale => "stale",
@@ -113,6 +116,7 @@ impl TxState {
             "active" => Self::Active,
             "verifying" => Self::Verifying,
             "landing" => Self::Landing,
+            "parked" => Self::Parked,
             "landed" => Self::Landed,
             "aborted" => Self::Aborted,
             _ => Self::Stale,
@@ -268,6 +272,12 @@ pub struct ClaimRecord {
 pub struct TransactionRecord {
     pub schema_version: String,
     pub tx_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_index: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_tx_id: Option<String>,
     pub slot_id: Option<String>,
     pub workspace_path: Option<String>,
     pub agent_id: String,
@@ -459,4 +469,49 @@ pub struct PoolPruneResult {
     pub stale_transactions_marked: usize,
     pub slots_removed: usize,
     pub slots_recycled: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ParkOutcome {
+    pub tx_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+    pub checkpoint_ref: String,
+    pub checkpoint_sha: String,
+    pub files_saved: usize,
+    pub slot_recycled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RebaseOutcome {
+    pub tx_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+    pub onto_ref: String,
+    pub old_base_sha: String,
+    pub new_base_sha: String,
+    pub files_rebased: usize,
+    pub clean: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DoctorReport {
+    pub git_version: String,
+    pub os: String,
+    pub filesystem: String,
+    pub journal_mode: String,
+    pub warm_slots: usize,
+    pub leased_slots: usize,
+    pub dirty_slots: usize,
+    pub broken_slots: usize,
+    pub orphan_slot_dirs: Vec<String>,
+    pub stale_tx_count: usize,
+    pub parked_tx_count: usize,
+    pub config_present: bool,
+    pub config_valid: bool,
+    pub config_warnings: Vec<String>,
+    pub kite_ctx_detected: bool,
 }

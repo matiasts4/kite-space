@@ -379,12 +379,30 @@ pub fn release_slot(
     }
 
     if allow_recycle && slot.strategy == Strategy::WarmPool && is_valid_worktree(&slot_path) {
-        let common_dir = repo_root.join(".git");
+        let common_dir = resolve_slot_git_dir_fast(repo_root)
+            .unwrap_or_else(|| repo_root.join(".git"));
         let current_head = resolve_ref_sha_fast(repo_root, &common_dir, "HEAD");
         let current_dep_fp = compute_dep_fingerprint(repo_root);
         let deps_match = slot.dep_fingerprint.as_deref() == Some(current_dep_fp.as_str());
         if !deps_match {
             unlink_ro_junctions(&slot_path);
+        }
+        // Fast path: if slot HEAD already matches target HEAD and status is clean, skip reset/clean spawns.
+        let already_at_head = deps_match
+            && current_head.is_some()
+            && slot.base_sha.as_deref() == current_head.as_deref()
+            && is_warm_slot_ready_fast(&slot_path, current_head.as_deref().unwrap_or(""));
+        if already_at_head
+            && git_trimmed(&slot_path, &["--no-optional-locks", "status", "--porcelain"]).is_none()
+        {
+            store.update_slot_state(
+                slot_id,
+                SlotState::Warm,
+                current_head.as_deref(),
+                Some(&current_dep_fp),
+                slot.sparse_hash.as_deref(),
+            )?;
+            return Ok((true, false));
         }
         let target_head = current_head.as_deref().unwrap_or("HEAD");
         let reset_ok = run_git(&slot_path, &["reset", "--hard", target_head])
@@ -411,7 +429,8 @@ pub fn release_slot(
                 .map(|o| o.status.success())
                 .unwrap_or(false)
         };
-        let status_clean = git_trimmed(&slot_path, &["status", "--porcelain"]).is_none();
+        let status_clean =
+            git_trimmed(&slot_path, &["--no-optional-locks", "status", "--porcelain"]).is_none();
         if reset_ok && clean_ok && status_clean {
             store.update_slot_state(
                 slot_id,
