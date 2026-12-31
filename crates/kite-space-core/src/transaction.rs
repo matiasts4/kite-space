@@ -1,7 +1,8 @@
 use crate::error::{ErrorCode, Result, SpaceError};
 use crate::exec::{
-    git_has_author_identity, git_trimmed, normalize_native_path, run_git, run_git_checked,
-    run_git_checked_with_env, run_git_hash_object_stdin, run_git_with_env,
+    git_has_author_identity, git_trimmed, normalize_native_path, resolve_ref_sha_fast,
+    resolve_slot_git_dir_fast, run_git, run_git_checked, run_git_checked_with_env,
+    run_git_hash_object_stdin, run_git_with_env,
 };
 use crate::fs_probe::{compute_strategies, detect_filesystem, resolve_shared_cargo_target_dir};
 use crate::physical::{acquire_slot, release_slot};
@@ -27,6 +28,7 @@ impl Drop for TempFileGuard {
 
 pub fn begin_transaction(
     repo_root: &Path,
+    git_common_dir: &Path,
     state_dir: &Path,
     store: &SpaceStore,
     req: BeginRequest,
@@ -44,7 +46,7 @@ pub fn begin_transaction(
         .map(ToString::to_string);
 
     let base_ref = req.base_ref.as_deref().unwrap_or("HEAD");
-    let base_sha = git_trimmed(repo_root, &["rev-parse", "--verify", base_ref]).ok_or_else(|| {
+    let base_sha = resolve_ref_sha_fast(repo_root, git_common_dir, base_ref).ok_or_else(|| {
         SpaceError::invalid(format!(
             "unable to resolve base ref '{base_ref}' (repository may have no commits yet)"
         ))
@@ -253,7 +255,8 @@ pub fn land_transaction(
 
     store.with_exclusive_land_lock(|| {
         let tx = store.get_transaction(&tx_id)?;
-        if !tx.state.is_live() {
+        let can_land_stale_dirty = tx.state == TxState::Stale && tx.slot_id.is_some();
+        if !tx.state.is_live() && !can_land_stale_dirty {
             return Err(SpaceError::invalid(format!(
                 "transaction '{tx_id}' cannot be landed (state={})",
                 tx.state.as_str()
@@ -636,18 +639,21 @@ fn capture_transaction_tree(
     let base_tree = git_trimmed(repo_root, &["rev-parse", &format!("{base_sha}^{{tree}}")])
         .ok_or_else(|| SpaceError::git(format!("unable to resolve base tree for {base_sha}")))?;
 
-    let slot_git_dir_raw = git_trimmed(
-        slot_path,
-        &["rev-parse", "--path-format=absolute", "--git-dir"],
-    )
-    .or_else(|| git_trimmed(slot_path, &["rev-parse", "--git-dir"]))
-    .ok_or_else(|| SpaceError::git(format!("invalid slot git dir: {}", slot_path.display())))?;
-    let slot_git_dir = {
-        let p = PathBuf::from(slot_git_dir_raw);
-        if p.is_relative() {
-            slot_path.join(p)
-        } else {
-            p
+    let slot_git_dir = match resolve_slot_git_dir_fast(slot_path) {
+        Some(dir) => dir,
+        None => {
+            let slot_git_dir_raw = git_trimmed(
+                slot_path,
+                &["rev-parse", "--path-format=absolute", "--git-dir"],
+            )
+            .or_else(|| git_trimmed(slot_path, &["rev-parse", "--git-dir"]))
+            .ok_or_else(|| SpaceError::git(format!("invalid slot git dir: {}", slot_path.display())))?;
+            let p = PathBuf::from(slot_git_dir_raw);
+            if p.is_relative() {
+                slot_path.join(p)
+            } else {
+                p
+            }
         }
     };
 
@@ -671,17 +677,38 @@ fn capture_transaction_tree(
         run_git_checked_with_env(slot_path, &["read-tree", "HEAD"], &idx_env)?;
     }
 
-    // Build pathspecs excluding hydrated dependency directories unless already tracked in base_sha.
-    let mut add_args: Vec<&str> = vec!["add", "-A", "--", "."];
-    let exclude_nm = !is_path_tracked_in_commit(repo_root, base_sha, "node_modules");
-    let exclude_venv = !is_path_tracked_in_commit(repo_root, base_sha, ".venv");
-    if exclude_nm {
-        add_args.push(":(exclude)node_modules");
+    // Build pathspecs excluding non-gitignored hydrated dependency directories unless already tracked in base_sha.
+    // Never pass `:(exclude)` for paths already ignored by `.gitignore`, since Git 2.38+ exits 1 on ignored pathspecs.
+    // Fast-path: skip `git ls-tree` and `git rm --cached` entirely when the dependency dir does not exist on disk.
+    let mut exclude_args: Vec<&str> = Vec::new();
+    let mut unstage_deps: Vec<&str> = Vec::new();
+    for dep in ["node_modules", ".venv"] {
+        if std::fs::symlink_metadata(slot_path.join(dep)).is_ok()
+            && !is_path_tracked_in_commit(repo_root, base_sha, dep)
+        {
+            unstage_deps.push(dep);
+            if path_exists_unignored(slot_path, dep) {
+                exclude_args.push(if dep == "node_modules" {
+                    ":(exclude)node_modules"
+                } else {
+                    ":(exclude).venv"
+                });
+            }
+        }
     }
-    if exclude_venv {
-        add_args.push(":(exclude).venv");
+    if std::fs::symlink_metadata(slot_path.join(".kite-space-ro-deps")).is_ok() {
+        unstage_deps.push(".kite-space-ro-deps");
+        if path_exists_unignored(slot_path, ".kite-space-ro-deps") {
+            exclude_args.push(":(exclude).kite-space-ro-deps");
+        }
     }
-    add_args.push(":(exclude).kite-space-ro-deps");
+
+    let mut add_args: Vec<&str> = vec!["add", "-A"];
+    if !exclude_args.is_empty() {
+        add_args.push("--");
+        add_args.push(".");
+        add_args.extend(exclude_args);
+    }
 
     let add_out = run_git_with_env(slot_path, &add_args, &idx_env)?;
     if !add_out.status.success() {
@@ -690,6 +717,12 @@ fn capture_transaction_tree(
             "failed staging transaction tree in {}: {stderr}",
             slot_path.display()
         )));
+    }
+
+    if !unstage_deps.is_empty() {
+        let mut rm_args: Vec<&str> = vec!["rm", "-r", "--cached", "--ignore-unmatch", "--"];
+        rm_args.extend(unstage_deps);
+        let _ = run_git_with_env(slot_path, &rm_args, &idx_env);
     }
 
     let tx_tree = run_git_checked_with_env(slot_path, &["write-tree"], &idx_env)?
@@ -710,6 +743,16 @@ fn capture_transaction_tree(
 
 fn is_path_tracked_in_commit(repo_root: &Path, commit: &str, path: &str) -> bool {
     git_trimmed(repo_root, &["ls-tree", "--name-only", commit, "--", path]).is_some()
+}
+
+fn path_exists_unignored(slot_path: &Path, rel: &str) -> bool {
+    if std::fs::symlink_metadata(slot_path.join(rel)).is_err() {
+        return false;
+    }
+    let ignored = run_git(slot_path, &["check-ignore", "-q", "--", rel])
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    !ignored
 }
 
 fn create_commit_tree(repo_root: &Path, tree: &str, parent: &str, message: &str) -> Result<String> {

@@ -98,6 +98,85 @@ pub fn git_has_author_identity(dir: &Path) -> bool {
         && git_trimmed(dir, &["config", "user.email"]).is_some()
 }
 
+pub fn resolve_repo_paths(dir: &Path) -> Result<(PathBuf, PathBuf)> {
+    let dot_git = dir.join(".git");
+    if dot_git.is_dir() && dot_git.join("HEAD").is_file() {
+        let root = normalize_native_path(&std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()));
+        let common = normalize_native_path(&root.join(".git"));
+        return Ok((common, root));
+    }
+    let common = resolve_git_common_dir(dir)?;
+    if common.file_name().and_then(|n| n.to_str()) == Some(".git") {
+        if let Some(parent) = common.parent() {
+            return Ok((common.clone(), normalize_native_path(parent)));
+        }
+    }
+    let top = git_trimmed(dir, &["rev-parse", "--show-toplevel"]).ok_or_else(|| {
+        SpaceError::new(
+            ErrorCode::NotAGitRepo,
+            format!("unable to resolve git toplevel for {}", dir.display()),
+        )
+    })?;
+    Ok((common, normalize_native_path(Path::new(&top))))
+}
+
+/// Fast-path gitdir resolver for linked worktree slots reading `<slot>/.git` directly (0 git spawns).
+pub fn resolve_slot_git_dir_fast(slot_path: &Path) -> Option<PathBuf> {
+    let dot_git = slot_path.join(".git");
+    if dot_git.is_dir() && dot_git.join("HEAD").is_file() {
+        return Some(normalize_native_path(&dot_git));
+    }
+    let content = std::fs::read_to_string(&dot_git).ok()?;
+    let first = content.lines().next()?.trim();
+    let raw_dir = first.strip_prefix("gitdir:")?.trim();
+    if raw_dir.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(raw_dir);
+    let resolved = if p.is_relative() {
+        slot_path.join(p)
+    } else {
+        p
+    };
+    if resolved.is_dir() && resolved.join("HEAD").is_file() {
+        Some(normalize_native_path(&resolved))
+    } else {
+        None
+    }
+}
+
+fn is_hex_sha(s: &str) -> bool {
+    let len = s.len();
+    (len == 40 || len == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Fast-path `HEAD` SHA resolution from `.git/HEAD` + loose ref (falls back to `git rev-parse --verify`).
+pub fn resolve_ref_sha_fast(repo_root: &Path, git_common_dir: &Path, git_ref: &str) -> Option<String> {
+    if git_ref == "HEAD" {
+        if let Some(git_dir) = resolve_slot_git_dir_fast(repo_root) {
+            if let Ok(head_raw) = std::fs::read_to_string(git_dir.join("HEAD")) {
+                let head = head_raw.trim();
+                if is_hex_sha(head) {
+                    return Some(head.to_string());
+                }
+                if let Some(sym) = head.strip_prefix("ref:") {
+                    let sym_rel = sym.trim();
+                    if !sym_rel.is_empty() && !sym_rel.contains("..") {
+                        let ref_path = git_common_dir.join(sym_rel);
+                        if let Ok(sha_raw) = std::fs::read_to_string(&ref_path) {
+                            let sha = sha_raw.trim();
+                            if is_hex_sha(sha) {
+                                return Some(sha.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    git_trimmed(repo_root, &["rev-parse", "--verify", git_ref])
+}
+
 pub fn resolve_git_common_dir(dir: &Path) -> Result<PathBuf> {
     let raw = git_trimmed(
         dir,

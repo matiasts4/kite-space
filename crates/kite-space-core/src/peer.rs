@@ -265,7 +265,76 @@ pub fn inspect_peer(
                 slot_path,
                 &["--no-optional-locks", "diff", &tx.base_sha],
             )?;
-            let raw = String::from_utf8_lossy(&out.stdout).to_string();
+            let mut raw = String::from_utf8_lossy(&out.stdout).to_string();
+            // Include newly created untracked files so Diff view covers new files, not only tracked edits.
+            if raw.len() < cap {
+                if let Ok(st) = run_git(
+                    slot_path,
+                    &[
+                        "--no-optional-locks",
+                        "status",
+                        "--porcelain",
+                        "--untracked-files=all",
+                    ],
+                ) {
+                    if st.status.success() {
+                        for line in String::from_utf8_lossy(&st.stdout).lines() {
+                            if raw.len() >= cap {
+                                break;
+                            }
+                            let Some(rest) = line.strip_prefix("?? ") else {
+                                continue;
+                            };
+                            let rel = rest.trim().trim_matches('"').replace('\\', "/");
+                            if rel.is_empty()
+                                || rel == ".kite-space-ro-deps"
+                                || rel == "node_modules"
+                                || rel.starts_with("node_modules/")
+                                || rel == ".venv"
+                                || rel.starts_with(".venv/")
+                            {
+                                continue;
+                            }
+                            let Ok((_norm, abs)) = resolve_confined_file(slot_path, &rel) else {
+                                continue;
+                            };
+                            if !abs.is_file() {
+                                continue;
+                            }
+                            if !raw.is_empty() && !raw.ends_with('\n') {
+                                raw.push('\n');
+                            }
+                            raw.push_str(&format!(
+                                "diff --git a/{rel} b/{rel}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel}\n"
+                            ));
+                            match std::fs::read(&abs) {
+                                Ok(bytes) if bytes.len() <= 64 * 1024 => {
+                                    if let Ok(text) = std::str::from_utf8(&bytes) {
+                                        let lines: Vec<&str> = text.lines().collect();
+                                        raw.push_str(&format!("@@ -0,0 +1,{} @@\n", lines.len()));
+                                        for l in lines {
+                                            raw.push('+');
+                                            raw.push_str(l);
+                                            raw.push('\n');
+                                            if raw.len() >= cap {
+                                                break;
+                                            }
+                                        }
+                                    } else {
+                                        raw.push_str("Binary files /dev/null and b/");
+                                        raw.push_str(&rel);
+                                        raw.push_str(" differ\n");
+                                    }
+                                }
+                                Ok(_) => {
+                                    raw.push_str("@@ -0,0 +1 @@\n+(file exceeds inline diff preview cap)\n");
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                    }
+                }
+            }
             let (content, truncated) = truncate_utf8_bytes(&raw, cap);
             Ok(InspectResult {
                 tx_id,

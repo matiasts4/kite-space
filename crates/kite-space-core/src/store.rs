@@ -352,6 +352,27 @@ impl SpaceStore {
         Ok(out)
     }
 
+    /// Lists all live transactions plus stale transactions that still retain an unmerged slot on disk.
+    pub fn list_actionable_transactions(&self) -> Result<Vec<TransactionRecord>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT t.tx_id, t.slot_id, s.path, t.agent_id, t.role, t.intent, t.base_sha,
+                    t.target_ref, t.strategy, t.state, t.touched_files_json, t.public_deltas_json,
+                    t.evidence_json, t.landed_sha, t.heartbeat_at, t.created_at, t.updated_at
+             FROM transactions t
+             LEFT JOIN slots s ON s.slot_id = t.slot_id
+             WHERE t.state IN ('active', 'verifying', 'landing')
+                OR (t.state = 'stale' AND t.slot_id IS NOT NULL)
+             ORDER BY t.updated_at DESC, t.tx_id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_transaction)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     pub fn update_sync(
         &self,
         tx_id: &str,

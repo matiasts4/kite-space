@@ -1,5 +1,8 @@
 use crate::error::{Result, SpaceError};
-use crate::exec::{git_trimmed, hidden_command, normalize_native_path, program_exists, run_git, run_git_checked};
+use crate::exec::{
+    git_trimmed, hidden_command, normalize_native_path, program_exists, resolve_ref_sha_fast,
+    resolve_slot_git_dir_fast, run_git, run_git_checked,
+};
 use crate::fs_probe::{compute_dep_fingerprint, supports_cow_reflink, supports_overlayfs};
 use crate::store::{now_unix_secs, SpaceStore};
 use crate::types::{DepsPolicy, PoolPruneResult, PoolStatus, SlotRecord, SlotState, Strategy};
@@ -65,16 +68,20 @@ pub fn acquire_slot(
             store.lease_warm_slot(Strategy::WarmPool, Some(&dep_fp), sparse_hash.as_deref())?
         {
             let slot_path = PathBuf::from(&slot.path);
-            if is_valid_worktree(&slot_path)
-                && prepare_warm_slot_for_lease(
-                    &slot_path,
-                    base_sha,
-                    &scope_dirs,
-                    slot.sparse_hash.as_deref(),
-                    sparse_hash.as_deref(),
-                )
-                .is_ok()
-            {
+            let fast_ready = slot.base_sha.as_deref() == Some(base_sha)
+                && slot.sparse_hash.as_deref() == sparse_hash.as_deref()
+                && is_warm_slot_ready_fast(&slot_path, base_sha);
+            let slot_ok = fast_ready
+                || (is_valid_worktree(&slot_path)
+                    && prepare_warm_slot_for_lease(
+                        &slot_path,
+                        base_sha,
+                        &scope_dirs,
+                        slot.sparse_hash.as_deref(),
+                        sparse_hash.as_deref(),
+                    )
+                    .is_ok());
+            if slot_ok {
                 let hydrated = hydrate_dependencies(
                     repo_root,
                     &slot_path,
@@ -165,7 +172,23 @@ fn resolve_effective_strategy(requested: Strategy, fs_name: &str) -> Strategy {
 }
 
 fn is_valid_worktree(path: &Path) -> bool {
-    path.is_dir() && git_trimmed(path, &["rev-parse", "--is-inside-work-tree"]).as_deref() == Some("true")
+    path.is_dir()
+        && (resolve_slot_git_dir_fast(path).is_some()
+            || git_trimmed(path, &["rev-parse", "--is-inside-work-tree"]).as_deref() == Some("true"))
+}
+
+/// Zero-subprocess verification that a previously cleaned `SlotState::Warm` slot still points to
+/// a valid worktree gitdir whose detached `HEAD` matches `expected_base_sha`.
+fn is_warm_slot_ready_fast(slot_path: &Path, expected_base_sha: &str) -> bool {
+    let Some(git_dir) = resolve_slot_git_dir_fast(slot_path) else {
+        return false;
+    };
+    if !git_dir.join("index").is_file() {
+        return false;
+    }
+    std::fs::read_to_string(git_dir.join("HEAD"))
+        .map(|raw| raw.trim() == expected_base_sha)
+        .unwrap_or(false)
 }
 
 fn provision_git_worktree(
@@ -355,7 +378,8 @@ pub fn release_slot(
     }
 
     if allow_recycle && slot.strategy == Strategy::WarmPool && is_valid_worktree(&slot_path) {
-        let current_head = git_trimmed(repo_root, &["rev-parse", "HEAD"]);
+        let common_dir = repo_root.join(".git");
+        let current_head = resolve_ref_sha_fast(repo_root, &common_dir, "HEAD");
         let current_dep_fp = compute_dep_fingerprint(repo_root);
         let deps_match = slot.dep_fingerprint.as_deref() == Some(current_dep_fp.as_str());
         if !deps_match {
@@ -434,7 +458,22 @@ pub fn prune_pool(repo_root: &Path, store: &SpaceStore, stale_secs: i64) -> Resu
 
     for tx in &stale_txs {
         if let Some(ref slot_id) = tx.slot_id {
+            let dirty_files = tx
+                .workspace_path
+                .as_deref()
+                .map(Path::new)
+                .filter(|p| p.is_dir())
+                .and_then(|p| crate::transaction::collect_slot_touched_files(p, &tx.base_sha).ok())
+                .unwrap_or_default();
+            if !dirty_files.is_empty() {
+                // Never silently wipe unmerged dirty edits: preserve directory, record touched files,
+                // and mark the slot Dirty so callers can surface explicit Land / Discard actions.
+                let _ = store.update_sync(&tx.tx_id, &dirty_files, &tx.public_deltas);
+                let _ = release_slot(repo_root, store, slot_id, true, false);
+                continue;
+            }
             let (recycled, removed) = release_slot(repo_root, store, slot_id, false, true)?;
+            let _ = store.set_tx_state(&tx.tx_id, crate::types::TxState::Stale, None, true);
             if recycled {
                 slots_recycled += 1;
             }

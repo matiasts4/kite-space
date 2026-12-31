@@ -9,7 +9,7 @@ pub mod types;
 pub mod validate;
 
 use crate::error::Result;
-use crate::exec::{normalize_native_path, resolve_canonical_repo_root, resolve_git_common_dir};
+use crate::exec::{normalize_native_path, resolve_repo_paths};
 use crate::fs_probe::build_probe_info;
 use crate::store::SpaceStore;
 use crate::types::{
@@ -31,8 +31,7 @@ pub struct KiteSpaceEngine {
 impl KiteSpaceEngine {
     /// Opens or initializes the KiteSpace store for any directory inside a Git repository.
     pub fn open(repo_or_subdir: &Path) -> Result<Self> {
-        let git_common_dir = resolve_git_common_dir(repo_or_subdir)?;
-        let repo_root = resolve_canonical_repo_root(repo_or_subdir)?;
+        let (git_common_dir, repo_root) = resolve_repo_paths(repo_or_subdir)?;
         let state_dir = match std::env::var_os("KITE_SPACE_ROOT") {
             Some(custom) if !custom.is_empty() => normalize_native_path(Path::new(&custom)),
             _ => normalize_native_path(&git_common_dir.join("kite-space")),
@@ -48,8 +47,7 @@ impl KiteSpaceEngine {
 
     /// Opens with an explicit state root (useful for tests or host-managed Dev Drive mounts).
     pub fn open_with_state_dir(repo_or_subdir: &Path, state_dir: &Path) -> Result<Self> {
-        let git_common_dir = resolve_git_common_dir(repo_or_subdir)?;
-        let repo_root = resolve_canonical_repo_root(repo_or_subdir)?;
+        let (git_common_dir, repo_root) = resolve_repo_paths(repo_or_subdir)?;
         let state_dir = normalize_native_path(state_dir);
         let store = SpaceStore::open(&state_dir)?;
         Ok(Self {
@@ -92,11 +90,21 @@ impl KiteSpaceEngine {
     }
 
     pub fn begin(&self, req: BeginRequest) -> Result<BeginResult> {
-        transaction::begin_transaction(&self.repo_root, &self.state_dir, &self.store, req)
+        transaction::begin_transaction(
+            &self.repo_root,
+            &self.git_common_dir,
+            &self.state_dir,
+            &self.store,
+            req,
+        )
     }
 
     pub fn get_transaction(&self, tx_id: &str) -> Result<TransactionRecord> {
         self.store.get_transaction(tx_id)
+    }
+
+    pub fn list_actionable_transactions(&self) -> Result<Vec<TransactionRecord>> {
+        self.store.list_actionable_transactions()
     }
 
     pub fn sync(&self, tx_id: &str, extra_deltas: &[String]) -> Result<SyncResult> {

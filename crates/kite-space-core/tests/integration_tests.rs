@@ -730,3 +730,120 @@ fn t5_apply_working_tree_mode_and_cow_fallback() {
         "main conflicting line\nline2\n"
     );
 }
+
+#[test]
+fn t6_land_succeeds_when_gitignore_ignores_node_modules_and_venv() {
+    let (_tmp, root) = init_repo();
+    fs::write(root.join(".gitignore"), "node_modules/\n.venv/\n.kite-space-ro-deps\n").unwrap();
+    assert!(run_git(&root, &["add", ".gitignore"]).unwrap().status.success());
+    assert!(run_git(&root, &["commit", "-m", "chore: ignore deps"]).unwrap().status.success());
+
+    fs::create_dir_all(root.join("node_modules/demo-pkg")).unwrap();
+    fs::write(root.join("node_modules/demo-pkg/index.js"), "module.exports = 1;\n").unwrap();
+
+    let engine = KiteSpaceEngine::open(&root).unwrap();
+    let tx = engine
+        .begin(BeginRequest {
+            agent_id: "worker-gitignore".into(),
+            intent: "Land in repo with gitignored node_modules".into(),
+            role: Some("frontend".into()),
+            base_ref: None,
+            target_ref: None,
+            scope: vec![],
+            strategy: Some(Strategy::WarmPool),
+            deps: DepsPolicy::Readonly,
+        })
+        .unwrap();
+
+    let slot_dir = PathBuf::from(&tx.workspace_path);
+    fs::create_dir_all(slot_dir.join(".venv/bin")).unwrap();
+    fs::write(slot_dir.join(".venv/bin/python"), "fake").unwrap();
+    fs::write(slot_dir.join("README.md"), "base readme\nupdated with gitignore\n").unwrap();
+    fs::write(slot_dir.join("new_feature.ts"), "export const ok = true;\n").unwrap();
+
+    let out = engine
+        .land(LandRequest {
+            tx_id: tx.tx.tx_id.clone(),
+            target_ref: None,
+            mode: LandMode::ApplyWorkingTree,
+            message: Some("feat: gitignore safe land".into()),
+            require_evidence: false,
+            dry_run: false,
+            keep_slot: false,
+        })
+        .expect("land must succeed even when .gitignore ignores node_modules and .venv");
+
+    assert!(out.landed);
+    assert!(out.slot_recycled, "WarmPool slot must recycle cleanly after land");
+    assert!(out.files_changed.contains(&"README.md".to_string()));
+    assert!(out.files_changed.contains(&"new_feature.ts".to_string()));
+    assert!(!out.files_changed.iter().any(|f| f.starts_with("node_modules") || f.starts_with(".venv") || f == ".kite-space-ro-deps"));
+    assert_eq!(
+        fs::read_to_string(root.join("new_feature.ts"))
+            .unwrap()
+            .replace("\r\n", "\n"),
+        "export const ok = true;\n"
+    );
+    assert_eq!(engine.pool_status().unwrap().warm, 1);
+}
+
+#[test]
+fn t6_pool_prune_recycles_clean_stale_slots_and_preserves_dirty_unmerged_slots() {
+    let (_tmp, root) = init_repo();
+    let engine = KiteSpaceEngine::open(&root).unwrap();
+
+    let clean = engine
+        .begin(BeginRequest {
+            agent_id: "stale-clean".into(),
+            intent: "Clean stale slot".into(),
+            role: None,
+            base_ref: None,
+            target_ref: None,
+            scope: vec![],
+            strategy: Some(Strategy::WarmPool),
+            deps: DepsPolicy::None,
+        })
+        .unwrap();
+    let dirty = engine
+        .begin(BeginRequest {
+            agent_id: "stale-dirty".into(),
+            intent: "Dirty stale slot".into(),
+            role: None,
+            base_ref: None,
+            target_ref: None,
+            scope: vec![],
+            strategy: Some(Strategy::WarmPool),
+            deps: DepsPolicy::None,
+        })
+        .unwrap();
+
+    let dirty_path = PathBuf::from(&dirty.workspace_path);
+    fs::write(dirty_path.join("unmerged.txt"), "precious work\n").unwrap();
+
+    // Backdate both heartbeats so both exceed stale threshold.
+    {
+        let conn = engine.store().connect().unwrap();
+        conn.execute("UPDATE transactions SET heartbeat_at = 1", []).unwrap();
+    }
+
+    let pruned = engine.pool_prune(60).expect("safe prune");
+    assert_eq!(pruned.slots_recycled, 1, "only clean stale slot should recycle");
+
+    let status = engine.pool_status().unwrap();
+    assert_eq!(status.warm, 1, "clean stale slot must become warm");
+    assert_eq!(status.dirty, 1, "dirty stale slot must be marked dirty and preserved");
+
+    // Dirty unmerged work must remain intact on disk and linked to its transaction.
+    assert_eq!(
+        fs::read_to_string(dirty_path.join("unmerged.txt"))
+            .unwrap()
+            .replace("\r\n", "\n"),
+        "precious work\n"
+    );
+    let dirty_rec = engine.get_transaction(&dirty.tx.tx_id).unwrap();
+    assert!(dirty_rec.slot_id.is_some(), "dirty tx must retain slot_id for recovery");
+    assert!(dirty_rec.touched_files.contains(&"unmerged.txt".to_string()));
+
+    let clean_rec = engine.get_transaction(&clean.tx.tx_id).unwrap();
+    assert!(clean_rec.slot_id.is_none(), "recycled stale tx must release slot_id");
+}
