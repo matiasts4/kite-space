@@ -1,22 +1,27 @@
 param(
     [string]$BloodExe = "C:\Users\PC\Desktop\Proyectos\kite-space\.kite\blood-wt\experiments\kite-space-blood\bin\kite-space-blood.exe",
-    [string]$RustExe  = "C:\Users\PC\Desktop\Proyectos\kite\src-tauri\target\debug\kite-space.exe"
+    [string]$RustExe  = "C:\Users\PC\Desktop\Proyectos\kite\src-tauri\target\release\kite-space.exe"
 )
 
 $ErrorActionPreference = "Continue"
 $results = @()
 
-function Invoke-Cli([string]$Exe, [string[]]$CliArgs) {
+function Invoke-Cli([string]$Exe, [string[]]$CliArgs, [string]$StdinData = "") {
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $Exe
     $psi.Arguments = ($CliArgs | ForEach-Object {
         if ($_ -match '\s|"') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
     }) -join ' '
+    $psi.RedirectStandardInput = $true
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
     $p = [System.Diagnostics.Process]::Start($psi)
+    if (-not [string]::IsNullOrEmpty($StdinData)) {
+        $p.StandardInput.Write($StdinData)
+    }
+    $p.StandardInput.Close()
     $stdout = $p.StandardOutput.ReadToEnd()
     $stderr = $p.StandardError.ReadToEnd()
     $p.WaitForExit()
@@ -146,9 +151,11 @@ try {
 
     Add-Check "land-conflict-exit-3-preserved" ($bl1.ExitCode -eq 0 -and $bl2.ExitCode -eq 3 -and $bPreserved -and $rl1.ExitCode -eq 0 -and $rl2.ExitCode -eq 3 -and $rPreserved) "l1=$($bl1.ExitCode),l2=$($bl2.ExitCode),kept=$bPreserved" "l1=$($rl1.ExitCode),l2=$($rl2.ExitCode),kept=$rPreserved"
 
-    # 12. hook claude-worktree-create -> strict raw path only
-    $bh = Invoke-Cli $BloodExe @("--repo", $bRepo, "hook", "claude-worktree-create", "--name", "wt-check")
-    $rh = Invoke-Cli $RustExe  @("--repo", $rRepo, "hook", "claude-worktree-create", "--name", "wt-check")
+    # 12. hook claude-worktree-create -> stdin JSON per Claude Code WorktreeCreate spec, raw path ONLY on stdout
+    $bHookIn = (@{ cwd = $bRepo; name = "wt-check" } | ConvertTo-Json -Compress)
+    $rHookIn = (@{ cwd = $rRepo; name = "wt-check" } | ConvertTo-Json -Compress)
+    $bh = Invoke-Cli $BloodExe @("hook", "claude-worktree-create") $bHookIn
+    $rh = Invoke-Cli $RustExe  @("hook", "claude-worktree-create") $rHookIn
     $bhExists = if ([string]::IsNullOrWhiteSpace($bh.Stdout)) { $false } else { Test-Path $bh.Stdout }
     $rhExists = if ([string]::IsNullOrWhiteSpace($rh.Stdout)) { $false } else { Test-Path $rh.Stdout }
     $bhOk = ($bh.ExitCode -eq 0) -and (-not $bh.Stdout.StartsWith("{")) -and $bhExists

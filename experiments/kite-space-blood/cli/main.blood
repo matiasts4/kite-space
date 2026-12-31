@@ -263,6 +263,57 @@ priv fn dispatch_cli() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, s
         return run_mcp_stdio(repo_dir)
     }
 
+    if cmd == "hook" {
+        if rest.len() >= 2u64 && rest[1u64] == "claude-worktree-create" {
+            let name = "claude-wt"
+            let j: u64 = 2u64
+            while j < rest.len() {
+                if rest[j] == "--name" {
+                    name = next_arg(rest, mut j, "--name") catch { e => return emit_error(e) }
+                }
+                j += 1u64
+            }
+            let hook_repo = repo_dir.clone()
+            let buf = std.bytes.Bytes.with_capacity(4096u64)
+            let _ = std.sys.Stdio.read_in(mut buf) catch { _ => 0u64 }
+            let stdin_raw = std.bytes.Bytes.into_str(move buf) catch { Malformed => "" }
+            let trimmed = stdin_raw.trim()
+            if !trimmed.is_empty() {
+                let parsed = std.json.Value.parse(trimmed) catch { std.json.Bad => {
+                    write_stderr_line("invalid WorktreeCreate JSON on stdin")
+                    return kite_space.core.EXIT_INVALID_INPUT.to_u8()
+                } }
+                if parsed.get_view("cwd") is .Some(cv) {
+                    if cv.as_str_view() is .Some(cs) {
+                        if !cs.trim().is_empty() {
+                            hook_repo = cs.trim()
+                        }
+                    }
+                }
+                if parsed.get_view("name") is .Some(nv) {
+                    if nv.as_str_view() is .Some(ns) {
+                        if !ns.trim().is_empty() {
+                            name = ns.trim()
+                        }
+                    }
+                }
+            }
+            let eng_h = kite_space.runtime.SpaceEngine.open(hook_repo) catch { e => {
+                write_stderr_line(e.message)
+                return e.exit_code().to_u8()
+            } }
+            let agent_id = "claude-${name}"
+            let b = eng_h.begin(agent_id, "Claude worktree ${name}", .Some("claude-worktree"), .None, .None, [], .None) catch { e => {
+                write_stderr_line(e.message)
+                return e.exit_code().to_u8()
+            } }
+            // STRICT contract: raw workspace directory path ONLY on stdout!
+            write_stdout_line(b.workspace_path)
+            return 0u8
+        }
+        return emit_error(kite_space.core.SpaceError.invalid("unknown hook subcommand"))
+    }
+
     let eng = kite_space.runtime.SpaceEngine.open(repo_dir) catch { e => return emit_error(e) }
 
     if cmd == "probe" {
@@ -302,27 +353,6 @@ priv fn dispatch_cli() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, s
         let b = eng.begin(agent, intent, role_opt, base_opt, target_opt, scopes, strat_opt) catch { e => return emit_error(e) }
         write_stdout_line(kite_space.core.encode_ok(cmd, kite_space.runtime.encode_begin_json(b)))
         return 0u8
-    }
-
-    if cmd == "hook" {
-        if rest.len() >= 2u64 && rest[1u64] == "claude-worktree-create" {
-            let name = "claude-wt"
-            let j: u64 = 2u64
-            while j < rest.len() {
-                if rest[j] == "--name" {
-                    name = next_arg(rest, mut j, "--name") catch { e => return emit_error(e) }
-                }
-                j += 1u64
-            }
-            let b = eng.begin("claude", name, .Some("hook"), .None, .None, [], .None) catch { e => {
-                write_stderr_line(e.message)
-                return e.exit_code().to_u8()
-            } }
-            // STRICT contract: raw workspace directory path ONLY on stdout!
-            write_stdout_line(b.workspace_path)
-            return 0u8
-        }
-        return emit_error(kite_space.core.SpaceError.invalid("unknown hook subcommand"))
     }
 
     if cmd == "claim" {
