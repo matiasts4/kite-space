@@ -1,0 +1,14 @@
+{
+  "name": "kite-space",
+  "owner": {
+    "name": "Kite Code Authors"
+  },
+  "plugins": [
+    {
+      "name": "kite-space",
+      "source": "./",
+      "version": "0.2.0",
+      "description": "Isolated agentic workspaces, cross-agent peer awareness, semantic conflict detection, and atomic transactional landing for Claude Code."
+    }
+  ]
+}

@@ -1,0 +1,36 @@
+# KiteSpace repository configuration (copy to .kitespace.toml)
+# Every path referenced here is strictly confined inside the repository root.
+
+[workspace]
+# Default target branch for atomic `land` operations
+target_ref = "refs/heads/kite-space/integration"
+# Physical isolation strategy: auto | cow | overlay | warm-pool | plain
+strategy = "auto"
+# Dependency hydration policy: auto | readonly | none
+deps = "auto"
+# Relative directories copied or hydrated into newly provisioned slots
+copy_files = [".env.example"]
+# Optional sparse-checkout cone paths for large monorepos
+# scope = ["crates/core", "packages/web"]
+
+[ports]
+# Deterministic per-slot port allocation: base + (slot_index * stride)
+base = 4100
+stride = 10
+# Environment variables exported inside the slot
+# APP_PORT = "offset:0"
+# API_PORT = "offset:1"
+
+[verify]
+# Require at least one passing verification record before `land`
+require_evidence = false
+# Named checks that agents can run and attach as evidence
+# [verify.checks]
+# test = "cargo test"
+# lint = "cargo clippy -- -D warnings"
+
+[hooks]
+# Opt-in lifecycle hooks executed with cwd set to the slot root (never runs arbitrary paths outside repo)
+# post_create = "echo slot ready"
+# pre_land = "echo verifying before land"
+# post_land = "echo landed"

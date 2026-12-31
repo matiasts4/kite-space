@@ -1,18 +1,31 @@
 # Using KiteSpace with Claude Code
 
-KiteSpace works with Claude Code via standard shell hooks or direct CLI calls — no daemon or plugin required.
+KiteSpace integrates natively with Claude Code via the root plugin marketplace (`WorktreeCreate`, `WorktreeRemove`, `SubagentStart`, `PostToolUse`) or direct CLI calls.
 
-## Recommended Session Flow
+## Install via Plugin Marketplace
 
-1. **Before parallel subagents / edits:**
+```text
+/plugin marketplace add matiasts4/kite-space
+/plugin install kite-space@kite-space
+```
+
+This wires:
+- `WorktreeCreate` -> `kite-space hook claude-worktree-create` (strict stdout contract: prints only the provisioned slot path)
+- `WorktreeRemove` -> `kite-space hook claude-worktree-remove`
+- `SubagentStart` -> `kite-space hook subagent-start`
+- `PostToolUse` -> `kite-space hook post-tool-use`
+- Skill: `skills/kite-space/SKILL.md`
+
+## Manual Session Flow
+
+1. **Provision an isolated workspace:**
    ```sh
-   kite-space probe --json
-   TX=$(kite-space begin --agent claude-worker-1 --intent "Implement billing webhook" --json)
+   kite-space up --agent claude-worker-1 --intent "Implement billing webhook" --slug billing-webhook --json
    ```
-2. **Declare soft claims & read sibling radar (~150-300 tokens):**
+2. **Check sibling radar (~150-300 tokens) & claim paths:**
    ```sh
-   kite-space claim "$TX_ID" --path src/billing/webhook.ts --mode write --json
    kite-space radar --exclude "$TX_ID" --format compact --max-tokens 250
+   kite-space claim "$TX_ID" --path src/billing/webhook.ts --mode write --json
    ```
 3. **Inspect a peer only on demand (Level 1 read-only):**
    ```sh

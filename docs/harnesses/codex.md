@@ -9,7 +9,7 @@ kite-space pool warm --count 3 --json
 
 ## Per-Task Wrapper
 ```sh
-RES=$(kite-space begin --agent codex-1 --intent "Fix parser edge case" --scope crates/parser --json)
+RES=$(kite-space up --agent codex-1 --intent "Fix parser edge case" --slug parser-fix --json)
 # Extract workspacePath, tx.txId, and env.CARGO_TARGET_DIR from JSON
 # Run codex inside workspacePath with exported env vars
 

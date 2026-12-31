@@ -14,7 +14,7 @@ KiteSpace is stateless and requires no background daemon, making it drop-in safe
 
 ```sh
 # Each matrix shard runs in an isolated transaction and lands onto a shared integration ref
-kite-space begin --agent "ci-$SHARD_ID" --intent "Automated codemod shard $SHARD_ID" \
+kite-space up --agent "ci-$SHARD_ID" --intent "Automated codemod shard $SHARD_ID" \
   --target refs/heads/ci/codemod-batch --json
 
 # After running checks inside the slot:

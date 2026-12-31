@@ -1,0 +1,18 @@
+{
+  "name": "kite-space",
+  "version": "0.2.0",
+  "description": "Git-compatible open standard and Rust engine for isolated agentic workspaces, progressive cross-agent peer awareness, embedded semantic conflict detection, and atomic transactional landing.",
+  "author": {
+    "name": "Kite Code Authors"
+  },
+  "license": "MIT OR Apache-2.0",
+  "keywords": [
+    "workspaces",
+    "git-worktree",
+    "isolation",
+    "semantic-diff",
+    "hooks",
+    "mcp",
+    "rust"
+  ]
+}

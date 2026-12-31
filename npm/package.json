@@ -1,0 +1,35 @@
+{
+  "name": "@kite-code/space",
+  "version": "0.2.0",
+  "description": "Git-compatible open standard, Rust engine, and compact MCP server for isolated agentic workspaces, cross-agent peer awareness, semantic conflict detection, and atomic transactional landing.",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "bin": {
+    "kite-space": "./bin/kite-space.mjs"
+  },
+  "files": [
+    "bin/",
+    "scripts/"
+  ],
+  "scripts": {
+    "postinstall": "node ./scripts/postinstall.mjs"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "ai",
+    "coding-agents",
+    "git-worktree",
+    "workspaces",
+    "isolation",
+    "semantic-diff",
+    "mcp",
+    "rust",
+    "sqlite"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/matiasts4/kite-space.git"
+  }
+}
