@@ -1,0 +1,18 @@
+[package]
+name = "kite-space-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Compact 6-tool stdio and opt-in localhost Streamable HTTP MCP server for KiteSpace"
+
+[dependencies]
+kite-space-core = { path = "../kite-space-core" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
