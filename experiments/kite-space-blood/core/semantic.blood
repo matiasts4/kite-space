@@ -1,0 +1,835 @@
+namespace kite_space.core
+
+// Pure zero-dependency byte-scanner semantic extractor for Rust, TypeScript,
+// JavaScript, Python, and Go. Runs in caps: [] with comment and string immunity.
+
+@derive(Copy, Eq, Show)
+pub enum LanguageKind {
+    Rust
+    TypeScript
+    JavaScript
+    Python
+    Go
+}
+
+pub fn LanguageKind.from_path(path: str) -> Option<LanguageKind> {
+    let lower = std.text.ascii_lower_str(path.trim())
+    if lower.ends_with(".rs") {
+        .Some(.Rust)
+    } else if lower.ends_with(".ts") || lower.ends_with(".tsx") || lower.ends_with(".mts") || lower.ends_with(".cts") {
+        .Some(.TypeScript)
+    } else if lower.ends_with(".js") || lower.ends_with(".jsx") || lower.ends_with(".mjs") || lower.ends_with(".cjs") {
+        .Some(.JavaScript)
+    } else if lower.ends_with(".py") {
+        .Some(.Python)
+    } else if lower.ends_with(".go") {
+        .Some(.Go)
+    } else {
+        .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ExportKind {
+    Function
+    Struct
+    Trait
+    Enum
+    Class
+    Interface
+    TypeAlias
+    Const
+}
+
+pub fn ExportKind.as_str(k: ExportKind) -> str {
+    match k {
+        .Function => "fn"
+        .Struct => "struct"
+        .Trait => "trait"
+        .Enum => "enum"
+        .Class => "class"
+        .Interface => "interface"
+        .TypeAlias => "type"
+        .Const => "const"
+    }
+}
+
+@derive(Eq, Show)
+pub struct ExportedSymbol {
+    pub name: str
+    pub kind: ExportKind
+    pub signature: str
+    pub line: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum DeltaKind {
+    Added
+    Removed
+    Modified
+}
+
+pub fn DeltaKind.as_str(k: DeltaKind) -> str {
+    match k {
+        .Added => "added"
+        .Removed => "removed"
+        .Modified => "modified"
+    }
+}
+
+@derive(Eq, Show)
+pub struct PublicDelta {
+    pub path: str
+    pub name: str
+    pub kind: DeltaKind
+    pub before_sig: Option<str>
+    pub after_sig: Option<str>
+}
+
+pub fn PublicDelta.format_compact(d: PublicDelta) -> str {
+    let prefix = match d.kind {
+        .Added => "+"
+        .Removed => "-"
+        .Modified => "~"
+    }
+    if d.after_sig is .Some(a) {
+        "${prefix} ${d.path}:${a}"
+    } else if d.before_sig is .Some(b) {
+        "${prefix} ${d.path}:${b}"
+    } else {
+        "${prefix} ${d.path}:${d.name}"
+    }
+}
+
+@derive(Eq, Show)
+pub struct SymbolRef {
+    pub file: str
+    pub symbol: str
+    pub line: u64
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
+priv fn is_hws(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+priv fn is_upper_ascii(b: u8) -> bool {
+    b >= 65u8 && b <= 90u8
+}
+
+// Collapses ASCII whitespace runs to single spaces and trims trailing delimiters.
+pub fn normalize_signature(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let prev_ws = true
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if is_ws(b) {
+            if !prev_ws {
+                out.push_byte(32u8)
+                prev_ws = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_ws = false
+        }
+        i += 1u64
+    }
+    let s = std.bytes.Bytes.into_str(move out) catch { Malformed => "" }
+    let end = s.len()
+    while end > 0u64 {
+        let lb = s.byte(end - 1u64)
+        if lb == 32u8 || lb == 59u8 || lb == 58u8 || lb == 44u8 || lb == 123u8 || lb == 61u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    let v: view str = s[0u64..end]
+    v.to_owned()
+}
+
+// Returns a copy of source line text with trailing line comment stripped (respecting quotes).
+priv fn strip_line_comment(line: str, hash_comment: bool) -> str {
+    let in_dq = false
+    let in_sq = false
+    let in_bt = false
+    let escaped = false
+    let i: u64 = 0u64
+    while i < line.len() {
+        let b = line.byte(i)
+        if escaped {
+            escaped = false
+            i += 1u64
+            continue
+        }
+        if (in_dq || in_sq || in_bt) && b == 92u8 {
+            escaped = true
+            i += 1u64
+            continue
+        }
+        if !in_sq && !in_bt && b == 34u8 {
+            in_dq = !in_dq
+            i += 1u64
+            continue
+        }
+        if !in_dq && !in_bt && b == 39u8 {
+            in_sq = !in_sq
+            i += 1u64
+            continue
+        }
+        if !in_dq && !in_sq && b == 96u8 {
+            in_bt = !in_bt
+            i += 1u64
+            continue
+        }
+        if !in_dq && !in_sq && !in_bt {
+            if hash_comment && b == 35u8 {
+                let prefix: view str = line[0u64..i]
+                return prefix.to_owned()
+            }
+            if !hash_comment && b == 47u8 && i + 1u64 < line.len() && line.byte(i + 1u64) == 47u8 {
+                let prefix: view str = line[0u64..i]
+                return prefix.to_owned()
+            }
+        }
+        i += 1u64
+    }
+    line.clone()
+}
+
+// Reads the first identifier starting at or after `from`, returning (name, end_offset).
+priv fn read_ident_at(s: str, from: u64) -> (str, u64) {
+    let i = from
+    while i < s.len() && is_hws(s.byte(i)) {
+        i += 1u64
+    }
+    if i >= s.len() || !is_ident_start(s.byte(i)) {
+        return ("", i)
+    }
+    let start = i
+    while i < s.len() && is_ident_cont(s.byte(i)) {
+        i += 1u64
+    }
+    let name_view: view str = s[start..i]
+    (name_view.to_owned(), i)
+}
+
+priv fn match_keyword(s: str, from: u64, kw: str) -> Option<u64> {
+    if from + kw.len() > s.len() {
+        return .None
+    }
+    let k: u64 = 0u64
+    while k < kw.len() {
+        if s.byte(from + k) != kw.byte(k) {
+            return .None
+        }
+        k += 1u64
+    }
+    let after = from + kw.len()
+    if after < s.len() && is_ident_cont(s.byte(after)) {
+        return .None
+    }
+    .Some(after)
+}
+
+priv fn skip_hws(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && is_hws(s.byte(i)) {
+        i += 1u64
+    }
+    i
+}
+
+priv fn cut_before_body(line: str) -> str {
+    let i: u64 = 0u64
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == 123u8 { // '{'
+            let p: view str = line[0u64..i]
+            return normalize_signature(p.to_owned())
+        }
+        i += 1u64
+    }
+    normalize_signature(line)
+}
+
+priv fn cut_before_colon(line: str) -> str {
+    // Cut at top-level ':' (paren depth 0) for Python def/class headers.
+    let depth: i64 = 0i64
+    let i: u64 = 0u64
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == 40u8 || b == 91u8 {
+            depth += 1i64
+        } else if (b == 41u8 || b == 93u8) && depth > 0i64 {
+            depth -= 1i64
+        } else if b == 58u8 && depth == 0i64 {
+            let p: view str = line[0u64..i]
+            return normalize_signature(p.to_owned())
+        }
+        i += 1u64
+    }
+    normalize_signature(line)
+}
+
+priv fn cut_before_eq(line: str) -> str {
+    let i: u64 = 0u64
+    while i < line.len() {
+        if line.byte(i) == 61u8 { // '='
+            let p: view str = line[0u64..i]
+            return normalize_signature(p.to_owned())
+        }
+        i += 1u64
+    }
+    normalize_signature(line)
+}
+
+// Strips comments and string literals into whitespace while preserving newlines,
+// so line numbers and token offsets remain 100% aligned with the original source.
+pub fn mask_comments_and_strings(lang: LanguageKind, source: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(source.len())
+    let n = source.len()
+    let i: u64 = 0u64
+    let is_py = lang == .Python
+
+    while i < n {
+        let b = source.byte(i)
+        // Line comment
+        if is_py && b == 35u8 {
+            while i < n && source.byte(i) != 10u8 {
+                out.push_byte(32u8)
+                i += 1u64
+            }
+            continue
+        }
+        if !is_py && b == 47u8 && i + 1u64 < n && source.byte(i + 1u64) == 47u8 {
+            while i < n && source.byte(i) != 10u8 {
+                out.push_byte(32u8)
+                i += 1u64
+            }
+            continue
+        }
+        // Block comment /* ... */ for C-family languages
+        if !is_py && b == 47u8 && i + 1u64 < n && source.byte(i + 1u64) == 42u8 {
+            out.push_byte(32u8)
+            out.push_byte(32u8)
+            i += 2u64
+            while i < n {
+                let cb = source.byte(i)
+                if cb == 42u8 && i + 1u64 < n && source.byte(i + 1u64) == 47u8 {
+                    out.push_byte(32u8)
+                    out.push_byte(32u8)
+                    i += 2u64
+                    break
+                }
+                if cb == 10u8 {
+                    out.push_byte(10u8)
+                } else {
+                    out.push_byte(32u8)
+                }
+                i += 1u64
+            }
+            continue
+        }
+        // Python triple-quoted string
+        if is_py && (b == 34u8 || b == 39u8) && i + 2u64 < n && source.byte(i + 1u64) == b && source.byte(i + 2u64) == b {
+            let quote = b
+            out.push_byte(32u8)
+            out.push_byte(32u8)
+            out.push_byte(32u8)
+            i += 3u64
+            while i < n {
+                let sb = source.byte(i)
+                if sb == 92u8 && i + 1u64 < n {
+                    out.push_byte(32u8)
+                    if source.byte(i + 1u64) == 10u8 { out.push_byte(10u8) } else { out.push_byte(32u8) }
+                    i += 2u64
+                    continue
+                }
+                if sb == quote && i + 2u64 < n && source.byte(i + 1u64) == quote && source.byte(i + 2u64) == quote {
+                    out.push_byte(32u8)
+                    out.push_byte(32u8)
+                    out.push_byte(32u8)
+                    i += 3u64
+                    break
+                }
+                if sb == 10u8 { out.push_byte(10u8) } else { out.push_byte(32u8) }
+                i += 1u64
+            }
+            continue
+        }
+        // Go / JS backtick strings
+        if !is_py && lang != .Rust && b == 96u8 {
+            out.push_byte(32u8)
+            i += 1u64
+            while i < n {
+                let sb = source.byte(i)
+                if lang == .TypeScript || lang == .JavaScript {
+                    if sb == 92u8 && i + 1u64 < n {
+                        out.push_byte(32u8)
+                        if source.byte(i + 1u64) == 10u8 { out.push_byte(10u8) } else { out.push_byte(32u8) }
+                        i += 2u64
+                        continue
+                    }
+                }
+                if sb == 96u8 {
+                    out.push_byte(32u8)
+                    i += 1u64
+                    break
+                }
+                if sb == 10u8 { out.push_byte(10u8) } else { out.push_byte(32u8) }
+                i += 1u64
+            }
+            continue
+        }
+        // Rust raw string r"..." / r#"..."#
+        if lang == .Rust && b == 114u8 && i + 1u64 < n && (source.byte(i + 1u64) == 34u8 || source.byte(i + 1u64) == 35u8) {
+            let prev_is_ident = i > 0u64 && is_ident_cont(source.byte(i - 1u64))
+            if !prev_is_ident {
+                let j = i + 1u64
+                let hashes: u64 = 0u64
+                while j < n && source.byte(j) == 35u8 {
+                    hashes += 1u64
+                    j += 1u64
+                }
+                if j < n && source.byte(j) == 34u8 {
+                    while i <= j {
+                        out.push_byte(32u8)
+                        i += 1u64
+                    }
+                    while i < n {
+                        let rb = source.byte(i)
+                        if rb == 34u8 {
+                            let h: u64 = 0u64
+                            while h < hashes && i + 1u64 + h < n && source.byte(i + 1u64 + h) == 35u8 {
+                                h += 1u64
+                            }
+                            if h == hashes {
+                                let k: u64 = 0u64
+                                while k <= hashes {
+                                    out.push_byte(32u8)
+                                    i += 1u64
+                                    k += 1u64
+                                }
+                                break
+                            }
+                        }
+                        if rb == 10u8 { out.push_byte(10u8) } else { out.push_byte(32u8) }
+                        i += 1u64
+                    }
+                    continue
+                }
+            }
+        }
+        // Regular double-quoted string literal
+        if b == 34u8 {
+            out.push_byte(32u8)
+            i += 1u64
+            while i < n {
+                let sb = source.byte(i)
+                if sb == 92u8 && i + 1u64 < n {
+                    out.push_byte(32u8)
+                    if source.byte(i + 1u64) == 10u8 { out.push_byte(10u8) } else { out.push_byte(32u8) }
+                    i += 2u64
+                    continue
+                }
+                if sb == 34u8 {
+                    out.push_byte(32u8)
+                    i += 1u64
+                    break
+                }
+                if sb == 10u8 { out.push_byte(10u8) } else { out.push_byte(32u8) }
+                i += 1u64
+            }
+            continue
+        }
+        // Single-quoted string (JS/TS/Py) or char literal (Rust/Go)
+        if b == 39u8 {
+            // In Rust, skip lifetime tokens like 'a or 'static rather than eating code.
+            if lang == .Rust {
+                if i + 2u64 < n && is_ident_start(source.byte(i + 1u64)) && source.byte(i + 2u64) != 39u8 {
+                    out.push_byte(b)
+                    i += 1u64
+                    continue
+                }
+            }
+            out.push_byte(32u8)
+            i += 1u64
+            while i < n {
+                let sb = source.byte(i)
+                if sb == 92u8 && i + 1u64 < n {
+                    out.push_byte(32u8)
+                    i += 2u64
+                    continue
+                }
+                if sb == 39u8 || sb == 10u8 {
+                    if sb == 10u8 { out.push_byte(10u8) } else { out.push_byte(32u8) }
+                    i += 1u64
+                    break
+                }
+                out.push_byte(32u8)
+                i += 1u64
+            }
+            continue
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str(move out) catch { Malformed => "" }
+}
+
+priv fn extract_rust_line(raw_line: str, line_no: u64, mut out: Vec<ExportedSymbol>) {
+    let stripped = strip_line_comment(raw_line, false)
+    let t = stripped.trim()
+    if t.is_empty() {
+        return
+    }
+    // Strictly `pub` (reject `pub(crate)`, `pub(super)`, etc.)
+    let p_opt = match_keyword(t, 0u64, "pub")
+    if p_opt is .Some(after_pub) {
+        let p = skip_hws(t, after_pub)
+        if p < t.len() && t.byte(p) == 40u8 {
+            return
+        }
+        // Optional qualifiers: async / unsafe / const / extern "C"
+        if match_keyword(t, p, "async") is .Some(ap) { p = skip_hws(t, ap) }
+        if match_keyword(t, p, "unsafe") is .Some(up) { p = skip_hws(t, up) }
+        if match_keyword(t, p, "const") is .Some(cp) {
+            let np = skip_hws(t, cp)
+            if match_keyword(t, np, "fn") is .Some(fp) {
+                let (name, _) = read_ident_at(t, fp)
+                if !name.is_empty() {
+                    out.push(ExportedSymbol { name: name, kind: .Function, signature: cut_before_body(t), line: line_no })
+                }
+                return
+            }
+            let (name, _) = read_ident_at(t, np)
+            if !name.is_empty() {
+                out.push(ExportedSymbol { name: name, kind: .Const, signature: cut_before_eq(t), line: line_no })
+            }
+            return
+        }
+        if match_keyword(t, p, "fn") is .Some(fp) {
+            let (name, _) = read_ident_at(t, fp)
+            if !name.is_empty() {
+                out.push(ExportedSymbol { name: name, kind: .Function, signature: cut_before_body(t), line: line_no })
+            }
+        } else if match_keyword(t, p, "struct") is .Some(sp) {
+            let (name, _) = read_ident_at(t, sp)
+            if !name.is_empty() {
+                out.push(ExportedSymbol { name: name, kind: .Struct, signature: cut_before_body(t), line: line_no })
+            }
+        } else if match_keyword(t, p, "trait") is .Some(tp) {
+            let (name, _) = read_ident_at(t, tp)
+            if !name.is_empty() {
+                out.push(ExportedSymbol { name: name, kind: .Trait, signature: cut_before_body(t), line: line_no })
+            }
+        } else if match_keyword(t, p, "enum") is .Some(ep) {
+            let (name, _) = read_ident_at(t, ep)
+            if !name.is_empty() {
+                out.push(ExportedSymbol { name: name, kind: .Enum, signature: cut_before_body(t), line: line_no })
+            }
+        } else if match_keyword(t, p, "type") is .Some(typ) {
+            let (name, _) = read_ident_at(t, typ)
+            if !name.is_empty() {
+                out.push(ExportedSymbol { name: name, kind: .TypeAlias, signature: normalize_signature(t), line: line_no })
+            }
+        }
+    }
+}
+
+priv fn extract_ts_js_line(raw_line: str, line_no: u64, mut out: Vec<ExportedSymbol>) {
+    let stripped = strip_line_comment(raw_line, false)
+    let t = stripped.trim()
+    if t.is_empty() {
+        return
+    }
+    if match_keyword(t, 0u64, "export") is .Some(after_exp) {
+        let p = skip_hws(t, after_exp)
+        if match_keyword(t, p, "default") is .Some(dp) { p = skip_hws(t, dp) }
+        if match_keyword(t, p, "declare") is .Some(dp2) { p = skip_hws(t, dp2) }
+        if match_keyword(t, p, "async") is .Some(ap) { p = skip_hws(t, ap) }
+        if match_keyword(t, p, "abstract") is .Some(abp) { p = skip_hws(t, abp) }
+
+        if match_keyword(t, p, "function") is .Some(fp) {
+            let fp2 = skip_hws(t, fp)
+            if fp2 < t.len() && t.byte(fp2) == 42u8 { fp2 += 1u64 } // generator function*
+            let (name, _) = read_ident_at(t, fp2)
+            if !name.is_empty() {
+                out.push(ExportedSymbol { name: name, kind: .Function, signature: cut_before_body(t), line: line_no })
+            }
+        } else if match_keyword(t, p, "class") is .Some(cp) {
+            let (name, _) = read_ident_at(t, cp)
+            if !name.is_empty() {
+                out.push(ExportedSymbol { name: name, kind: .Class, signature: cut_before_body(t), line: line_no })
+            }
+        } else if match_keyword(t, p, "interface") is .Some(ip) {
+            let (name, _) = read_ident_at(t, ip)
+            if !name.is_empty() {
+                out.push(ExportedSymbol { name: name, kind: .Interface, signature: cut_before_body(t), line: line_no })
+            }
+        } else if match_keyword(t, p, "type") is .Some(tp) {
+            let (name, _) = read_ident_at(t, tp)
+            if !name.is_empty() {
+                out.push(ExportedSymbol { name: name, kind: .TypeAlias, signature: normalize_signature(t), line: line_no })
+            }
+        } else if match_keyword(t, p, "enum") is .Some(ep) {
+            let (name, _) = read_ident_at(t, ep)
+            if !name.is_empty() {
+                out.push(ExportedSymbol { name: name, kind: .Enum, signature: cut_before_body(t), line: line_no })
+            }
+        } else if match_keyword(t, p, "const") is .Some(cop) {
+            let (name, _) = read_ident_at(t, cop)
+            if !name.is_empty() {
+                out.push(ExportedSymbol { name: name, kind: .Const, signature: cut_before_eq(t), line: line_no })
+            }
+        }
+    }
+}
+
+priv fn extract_python_line(raw_line: str, line_no: u64, mut out: Vec<ExportedSymbol>) {
+    // Only top-level definitions (no leading whitespace)
+    if raw_line.is_empty() || is_hws(raw_line.byte(0u64)) {
+        return
+    }
+    let stripped = strip_line_comment(raw_line, true)
+    let t = stripped.trim()
+    if t.is_empty() {
+        return
+    }
+    let p: u64 = 0u64
+    if match_keyword(t, p, "async") is .Some(ap) { p = skip_hws(t, ap) }
+    if match_keyword(t, p, "def") is .Some(dp) {
+        let (name, _) = read_ident_at(t, dp)
+        if !name.is_empty() && !name.starts_with("_") {
+            out.push(ExportedSymbol { name: name, kind: .Function, signature: cut_before_colon(t), line: line_no })
+        }
+    } else if match_keyword(t, p, "class") is .Some(cp) {
+        let (name, _) = read_ident_at(t, cp)
+        if !name.is_empty() && !name.starts_with("_") {
+            out.push(ExportedSymbol { name: name, kind: .Class, signature: cut_before_colon(t), line: line_no })
+        }
+    }
+}
+
+priv fn extract_go_line(raw_line: str, line_no: u64, mut out: Vec<ExportedSymbol>) {
+    let stripped = strip_line_comment(raw_line, false)
+    let t = stripped.trim()
+    if t.is_empty() {
+        return
+    }
+    if match_keyword(t, 0u64, "func") is .Some(fp) {
+        let p = skip_hws(t, fp)
+        // Skip optional method receiver: func (r *Recv) Name(...)
+        if p < t.len() && t.byte(p) == 40u8 {
+            while p < t.len() && t.byte(p) != 41u8 {
+                p += 1u64
+            }
+            if p < t.len() { p += 1u64 }
+        }
+        let (name, _) = read_ident_at(t, p)
+        if !name.is_empty() && is_upper_ascii(name.byte(0u64)) {
+            out.push(ExportedSymbol { name: name, kind: .Function, signature: cut_before_body(t), line: line_no })
+        }
+    } else if match_keyword(t, 0u64, "type") is .Some(tp) {
+        let (name, after_name) = read_ident_at(t, tp)
+        if !name.is_empty() && is_upper_ascii(name.byte(0u64)) {
+            let np = skip_hws(t, after_name)
+            let kind: ExportKind = if match_keyword(t, np, "struct") is .Some(_) {
+                .Struct
+            } else if match_keyword(t, np, "interface") is .Some(_) {
+                .Interface
+            } else {
+                .TypeAlias
+            }
+            out.push(ExportedSymbol { name: name, kind: kind, signature: cut_before_body(t), line: line_no })
+        }
+    }
+}
+
+// Extracts exported symbols from `source` based on language inferred from `path`.
+// Masks comments and strings first so commented-out or stringified declarations are ignored.
+pub fn extract_exports(path: str, source: str) -> Vec<ExportedSymbol> {
+    let out: Vec<ExportedSymbol> = []
+    let .Some(lang) = LanguageKind.from_path(path) else {
+        return out
+    }
+    let masked = mask_comments_and_strings(lang, source)
+    let line_no: u64 = 1u64
+    let at: u64 = 0u64
+    while at < masked.len() {
+        let start = at
+        let end = std.bytes.next_line(masked, mut at)
+        let line_view: view str = masked[start..end]
+        let line_s = line_view.to_owned()
+        match lang {
+            .Rust => extract_rust_line(line_s, line_no, mut out)
+            .TypeScript | .JavaScript => extract_ts_js_line(line_s, line_no, mut out)
+            .Python => extract_python_line(line_s, line_no, mut out)
+            .Go => extract_go_line(line_s, line_no, mut out)
+        }
+        line_no += 1u64
+    }
+    out
+}
+
+priv fn find_symbol_by_name(list: [ExportedSymbol], name: str) -> Option<ExportedSymbol> {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].name == name {
+            return .Some(list[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+// Diffs exported symbols between before_source and after_source for `path`.
+pub fn diff_exports(path: str, before_source: str, after_source: str) -> Vec<PublicDelta> {
+    let before = extract_exports(path, before_source)
+    let after = extract_exports(path, after_source)
+    let out: Vec<PublicDelta> = []
+
+    let i: u64 = 0u64
+    while i < before.len() {
+        let bs = before[i]
+        if find_symbol_by_name(after, bs.name) is .Some(as_sym) {
+            if bs.signature != as_sym.signature {
+                out.push(PublicDelta {
+                    path: path.clone()
+                    name: bs.name.clone()
+                    kind: .Modified
+                    before_sig: .Some(bs.signature.clone())
+                    after_sig: .Some(as_sym.signature.clone())
+                })
+            }
+        } else {
+            out.push(PublicDelta {
+                path: path.clone()
+                name: bs.name.clone()
+                kind: .Removed
+                before_sig: .Some(bs.signature.clone())
+                after_sig: .None
+            })
+        }
+        i += 1u64
+    }
+
+    let j: u64 = 0u64
+    while j < after.len() {
+        let as_sym = after[j]
+        if find_symbol_by_name(before, as_sym.name) is .None {
+            out.push(PublicDelta {
+                path: path.clone()
+                name: as_sym.name.clone()
+                kind: .Added
+                before_sig: .None
+                after_sig: .Some(as_sym.signature.clone())
+            })
+        }
+        j += 1u64
+    }
+
+    out
+}
+
+priv fn str_in_slice(items: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+// Finds identifier references to any name in `symbol_names` within `source`,
+// skipping comments and string literals across all 5 languages.
+pub fn find_symbol_references(path: str, source: str, symbol_names: [str]) -> Vec<SymbolRef> {
+    let out: Vec<SymbolRef> = []
+    if symbol_names.is_empty() {
+        return out
+    }
+    let .Some(lang) = LanguageKind.from_path(path) else {
+        return out
+    }
+    let masked = mask_comments_and_strings(lang, source)
+    let line_no: u64 = 1u64
+    let n = masked.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = masked.byte(i)
+        if b == 10u8 {
+            line_no += 1u64
+            i += 1u64
+            continue
+        }
+        if is_ident_start(b) {
+            let start = i
+            while i < n && is_ident_cont(masked.byte(i)) {
+                i += 1u64
+            }
+            let tok_view: view str = masked[start..i]
+            let tok = tok_view.to_owned()
+            if str_in_slice(symbol_names, tok) {
+                out.push(SymbolRef {
+                    file: path.clone()
+                    symbol: tok
+                    line: line_no
+                })
+            }
+            continue
+        }
+        i += 1u64
+    }
+    out
+}
+
+// Cross-checks removed/modified public deltas against peer files to produce symbolConflicts.
+pub fn detect_symbol_conflicts(
+    deltas: [PublicDelta],
+    peer_files: [(str, str)],
+) -> Vec<str> {
+    let breaking_names: Vec<str> = []
+    let i: u64 = 0u64
+    while i < deltas.len() {
+        let d = deltas[i]
+        if (d.kind == .Removed || d.kind == .Modified) && !str_in_slice(breaking_names, d.name) {
+            breaking_names.push(d.name.clone())
+        }
+        i += 1u64
+    }
+    let conflicts: Vec<str> = []
+    if breaking_names.is_empty() {
+        return conflicts
+    }
+    let fi: u64 = 0u64
+    while fi < peer_files.len() {
+        let (fpath, fsrc) = peer_files[fi]
+        let refs = find_symbol_references(fpath, fsrc, breaking_names)
+        let ri: u64 = 0u64
+        while ri < refs.len() {
+            let r = refs[ri]
+            let msg = "${r.file}:${r.line} references changed symbol '${r.symbol}'"
+            if !str_in_slice(conflicts, msg) {
+                conflicts.push(msg)
+            }
+            ri += 1u64
+        }
+        fi += 1u64
+    }
+    conflicts
+}

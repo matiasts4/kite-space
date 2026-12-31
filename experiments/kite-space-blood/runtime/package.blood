@@ -1,0 +1,10 @@
+Package {
+    name: "kite_space.runtime"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
+    test_caps: [.Env]
+    deps: [
+        Dep { name: "kite_space.core" }
+        Dep { name: "kite_space.store", caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

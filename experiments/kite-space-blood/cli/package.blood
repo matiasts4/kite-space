@@ -1,0 +1,11 @@
+Package {
+    name: "kite-space-blood"
+    version: "0.1.0"
+    entry: "kite_space.cli.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
+    deps: [
+        Dep { name: "kite_space.core" }
+        Dep { name: "kite_space.store", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "kite_space.runtime", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+    ]
+}

@@ -1,20 +1,56 @@
 namespace kite_space.store
 
-// Exact SQLite WAL coordination schema from SPEC.md section 3 (v1).
-// Matches Rust crates/kite-space-core/src/store.rs byte-for-byte.
+// Exact SQLite WAL coordination schema v2 (SPEC.md + v2 lifecycle columns).
+// Matches Rust crates/kite-space-core/src/{store.rs,store_migrate.rs}.
 priv const SCHEMA_META_SQL: str = "CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
 
 priv const SLOTS_SQL: str = "CREATE TABLE IF NOT EXISTS slots (slot_id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, strategy TEXT NOT NULL, state TEXT NOT NULL CHECK (state IN ('warm', 'leased', 'dirty', 'broken')), base_sha TEXT, dep_fingerprint TEXT, sparse_hash TEXT, last_used_at INTEGER NOT NULL)"
 
-priv const TRANSACTIONS_SQL: str = "CREATE TABLE IF NOT EXISTS transactions (tx_id TEXT PRIMARY KEY, slot_id TEXT REFERENCES slots(slot_id), agent_id TEXT NOT NULL, role TEXT, intent TEXT NOT NULL, base_sha TEXT NOT NULL, target_ref TEXT NOT NULL, strategy TEXT NOT NULL, state TEXT NOT NULL CHECK (state IN ('active', 'verifying', 'landing', 'landed', 'aborted', 'stale')), touched_files_json TEXT NOT NULL DEFAULT '[]', public_deltas_json TEXT NOT NULL DEFAULT '[]', evidence_json TEXT NOT NULL DEFAULT '[]', landed_sha TEXT, heartbeat_at INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)"
+priv const TRANSACTIONS_SQL: str = "CREATE TABLE IF NOT EXISTS transactions (tx_id TEXT PRIMARY KEY, slot_id TEXT REFERENCES slots(slot_id), slug TEXT, slot_index INTEGER, parent_tx_id TEXT, agent_id TEXT NOT NULL, role TEXT, intent TEXT NOT NULL, base_sha TEXT NOT NULL, target_ref TEXT NOT NULL, strategy TEXT NOT NULL, state TEXT NOT NULL CHECK (state IN ('active', 'verifying', 'landing', 'parked', 'landed', 'aborted', 'stale')), touched_files_json TEXT NOT NULL DEFAULT '[]', public_deltas_json TEXT NOT NULL DEFAULT '[]', evidence_json TEXT NOT NULL DEFAULT '[]', landed_sha TEXT, heartbeat_at INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)"
 
 priv const CLAIMS_SQL: str = "CREATE TABLE IF NOT EXISTS claims (claim_id TEXT PRIMARY KEY, tx_id TEXT NOT NULL REFERENCES transactions(tx_id) ON DELETE CASCADE, kind TEXT NOT NULL CHECK (kind IN ('path', 'glob', 'symbol')), target TEXT NOT NULL, mode TEXT NOT NULL CHECK (mode IN ('write', 'read_dep', 'contract')), note TEXT, created_at INTEGER NOT NULL, expires_at INTEGER)"
 
 priv const EVENTS_SQL: str = "CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, tx_id TEXT, kind TEXT NOT NULL, payload_json TEXT NOT NULL, created_at INTEGER NOT NULL)"
 
 priv const IDX_TX_STATE_SQL: str = "CREATE INDEX IF NOT EXISTS idx_tx_state ON transactions(state)"
+priv const IDX_TX_SLUG_SQL: str = "CREATE INDEX IF NOT EXISTS idx_tx_slug ON transactions(slug)"
 priv const IDX_CLAIMS_TX_SQL: str = "CREATE INDEX IF NOT EXISTS idx_claims_tx ON claims(tx_id)"
 priv const IDX_CLAIMS_TARGET_SQL: str = "CREATE INDEX IF NOT EXISTS idx_claims_target ON claims(target)"
+
+priv const CREATE_TX_V2_SQL: str = "CREATE TABLE transactions_v2 (tx_id TEXT PRIMARY KEY, slot_id TEXT REFERENCES slots(slot_id), slug TEXT, slot_index INTEGER, parent_tx_id TEXT, agent_id TEXT NOT NULL, role TEXT, intent TEXT NOT NULL, base_sha TEXT NOT NULL, target_ref TEXT NOT NULL, strategy TEXT NOT NULL, state TEXT NOT NULL CHECK (state IN ('active', 'verifying', 'landing', 'parked', 'landed', 'aborted', 'stale')), touched_files_json TEXT NOT NULL DEFAULT '[]', public_deltas_json TEXT NOT NULL DEFAULT '[]', evidence_json TEXT NOT NULL DEFAULT '[]', landed_sha TEXT, heartbeat_at INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)"
+
+priv const COPY_TX_V1_TO_V2_SQL: str = "INSERT INTO transactions_v2 (tx_id, slot_id, slug, slot_index, parent_tx_id, agent_id, role, intent, base_sha, target_ref, strategy, state, touched_files_json, public_deltas_json, evidence_json, landed_sha, heartbeat_at, created_at, updated_at) SELECT tx_id, slot_id, NULL, NULL, NULL, agent_id, role, intent, base_sha, target_ref, strategy, state, touched_files_json, public_deltas_json, evidence_json, landed_sha, heartbeat_at, created_at, updated_at FROM transactions"
+
+pub fn slugify(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    let last_dash = false
+    let i: u64 = 0u64
+    let trimmed = raw.trim()
+    while i < trimmed.len() && out.len() < 48u64 {
+        let b = trimmed.byte(i)
+        let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        let is_alnum = (lb >= 97u8 && lb <= 122u8) || (lb >= 48u8 && lb <= 57u8)
+        if is_alnum {
+            out.push_byte(lb)
+            last_dash = false
+        } else if !last_dash && out.len() > 0u64 {
+            out.push_byte(45u8)
+            last_dash = true
+        }
+        i += 1u64
+    }
+    let s = std.bytes.Bytes.into_str(move out) catch { Malformed => "tx" }
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 45u8 {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        "tx"
+    } else {
+        let v: view str = s[0u64..end]
+        v.to_owned()
+    }
+}
 
 pub fn now_unix_secs() -> i64 needs { std.sys.Clock } {
     std.time.wall_ns() / 1000000000i64
@@ -74,13 +110,50 @@ priv fn apply_pragmas(mut db: bsqlite.Database) needs { std.sys.Fs } fails { kit
     let _ = db.exec("PRAGMA foreign_keys = ON") catch { e => fail db_err(e) }
 }
 
+priv fn migrate_if_needed(mut db: bsqlite.Database) needs { std.sys.Fs } fails { kite_space.core.SpaceError } {
+    let has_rows = db.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'transactions'") catch { e => fail db_err(e) }
+    if cell_i64(has_rows, 0u64, 0u64) == 0i64 {
+        return
+    }
+    let sql_rows = db.query("SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name = 'transactions'") catch { e => fail db_err(e) }
+    let table_sql = cell_str(sql_rows, 0u64, 0u64)
+    let info_rows = db.query("PRAGMA table_info(transactions)") catch { e => fail db_err(e) }
+    let has_slug = false
+    let has_slot_index = false
+    let has_parent = false
+    let r: u64 = 0u64
+    while r < info_rows.len() {
+        let col = cell_str(info_rows, r, 1u64)
+        if col == "slug" { has_slug = true }
+        if col == "slot_index" { has_slot_index = true }
+        if col == "parent_tx_id" { has_parent = true }
+        r += 1u64
+    }
+    let needs_v2 = !has_slug || !has_slot_index || !has_parent || !table_sql.contains("'parked'")
+    if !needs_v2 {
+        return
+    }
+    let _ = db.exec("PRAGMA foreign_keys = OFF") catch { e => fail db_err(e) }
+    db.transaction_immediate { mut db =>
+        let _ = db.exec(CREATE_TX_V2_SQL)?
+        let _ = db.exec(COPY_TX_V1_TO_V2_SQL)?
+        let _ = db.exec("DROP TABLE transactions")?
+        let _ = db.exec("ALTER TABLE transactions_v2 RENAME TO transactions")?
+        let _ = db.exec(IDX_TX_STATE_SQL)?
+        let _ = db.exec(IDX_TX_SLUG_SQL)?
+    } catch { e => fail db_err(e) }
+    let _ = db.exec("PRAGMA foreign_keys = ON") catch { e => fail db_err(e) }
+}
+
 priv fn apply_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { kite_space.core.SpaceError } {
     let _ = db.exec(SCHEMA_META_SQL) catch { e => fail db_err(e) }
     let _ = db.exec(SLOTS_SQL) catch { e => fail db_err(e) }
     let _ = db.exec(TRANSACTIONS_SQL) catch { e => fail db_err(e) }
     let _ = db.exec(CLAIMS_SQL) catch { e => fail db_err(e) }
     let _ = db.exec(EVENTS_SQL) catch { e => fail db_err(e) }
+    migrate_if_needed(mut db)?
     let _ = db.exec(IDX_TX_STATE_SQL) catch { e => fail db_err(e) }
+    let _ = db.exec(IDX_TX_SLUG_SQL) catch { e => fail db_err(e) }
     let _ = db.exec(IDX_CLAIMS_TX_SQL) catch { e => fail db_err(e) }
     let _ = db.exec(IDX_CLAIMS_TARGET_SQL) catch { e => fail db_err(e) }
 }
@@ -120,33 +193,41 @@ priv fn row_to_slot(rows: bsqlite.RowSet, r: u64) -> kite_space.core.SlotRecord 
 }
 
 priv fn row_to_transaction(rows: bsqlite.RowSet, r: u64) -> kite_space.core.TransactionRecord {
-    let strategy_raw = cell_str(rows, r, 8u64)
-    let state_raw = cell_str(rows, r, 9u64)
-    let touched_raw = cell_str(rows, r, 10u64)
-    let deltas_raw = cell_str(rows, r, 11u64)
-    let evidence_raw = cell_str(rows, r, 12u64)
+    let slot_idx_opt: Option<i64> = if rows.cell(r, 4u64) is .Some(v) {
+        if v.is_null() { .None } else { v.as_i64() }
+    } else { .None }
+    let strategy_raw = cell_str(rows, r, 11u64)
+    let state_raw = cell_str(rows, r, 12u64)
+    let touched_raw = cell_str(rows, r, 13u64)
+    let deltas_raw = cell_str(rows, r, 14u64)
+    let evidence_raw = cell_str(rows, r, 15u64)
     let strategy: kite_space.core.Strategy = if kite_space.core.Strategy.parse_opt(strategy_raw) is .Some(st) { st } else { kite_space.core.Strategy.PlainWorktree }
     kite_space.core.TransactionRecord {
         schema_version: kite_space.core.SCHEMA_VERSION
         tx_id: cell_str(rows, r, 0u64)
         slot_id: cell_opt_str(rows, r, 1u64)
         workspace_path: cell_opt_str(rows, r, 2u64)
-        agent_id: cell_str(rows, r, 3u64)
-        role: cell_opt_str(rows, r, 4u64)
-        intent: cell_str(rows, r, 5u64)
-        base_sha: cell_str(rows, r, 6u64)
-        target_ref: cell_str(rows, r, 7u64)
+        slug: cell_opt_str(rows, r, 3u64)
+        slot_index: slot_idx_opt
+        parent_tx_id: cell_opt_str(rows, r, 5u64)
+        agent_id: cell_str(rows, r, 6u64)
+        role: cell_opt_str(rows, r, 7u64)
+        intent: cell_str(rows, r, 8u64)
+        base_sha: cell_str(rows, r, 9u64)
+        target_ref: cell_str(rows, r, 10u64)
         strategy: strategy
         state: kite_space.core.TxState.parse(state_raw)
         touched_files: kite_space.core.decode_str_list_json(touched_raw)
         public_deltas: kite_space.core.decode_str_list_json(deltas_raw)
         evidence: kite_space.core.decode_evidence_list_json(evidence_raw)
-        landed_sha: cell_opt_str(rows, r, 13u64)
-        heartbeat_at: cell_i64(rows, r, 14u64)
-        created_at: cell_i64(rows, r, 15u64)
-        updated_at: cell_i64(rows, r, 16u64)
+        landed_sha: cell_opt_str(rows, r, 16u64)
+        heartbeat_at: cell_i64(rows, r, 17u64)
+        created_at: cell_i64(rows, r, 18u64)
+        updated_at: cell_i64(rows, r, 19u64)
     }
 }
+
+priv const SELECT_TX_COLS: str = "t.tx_id, t.slot_id, s.path, t.slug, t.slot_index, t.parent_tx_id, t.agent_id, t.role, t.intent, t.base_sha, t.target_ref, t.strategy, t.state, t.touched_files_json, t.public_deltas_json, t.evidence_json, t.landed_sha, t.heartbeat_at, t.created_at, t.updated_at"
 
 priv fn row_to_claim(rows: bsqlite.RowSet, r: u64) -> kite_space.core.ClaimRecord {
     let kind_raw = cell_str(rows, r, 2u64)
@@ -326,6 +407,13 @@ pub fn SpaceStore.insert_transaction(
         let params: Vec<bsqlite.OwnedVal> = []
         params.push(bsqlite.OwnedVal.text(rec.tx_id))
         params.push(opt_text_param(rec.slot_id))
+        params.push(opt_text_param(rec.slug))
+        if rec.slot_index is .Some(si) {
+            params.push(bsqlite.OwnedVal.Int(si))
+        } else {
+            params.push(bsqlite.OwnedVal.Null)
+        }
+        params.push(opt_text_param(rec.parent_tx_id))
         params.push(bsqlite.OwnedVal.text(rec.agent_id))
         params.push(opt_text_param(rec.role))
         params.push(bsqlite.OwnedVal.text(rec.intent))
@@ -341,7 +429,7 @@ pub fn SpaceStore.insert_transaction(
         params.push(bsqlite.OwnedVal.Int(rec.created_at))
         params.push(bsqlite.OwnedVal.Int(rec.updated_at))
         let _ = db.exec_params(
-            "INSERT INTO transactions (tx_id, slot_id, agent_id, role, intent, base_sha, target_ref, strategy, state, touched_files_json, public_deltas_json, evidence_json, landed_sha, heartbeat_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            "INSERT INTO transactions (tx_id, slot_id, slug, slot_index, parent_tx_id, agent_id, role, intent, base_sha, target_ref, strategy, state, touched_files_json, public_deltas_json, evidence_json, landed_sha, heartbeat_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
             params,
         )?
         let agent_q = kite_space.core.json_quote(rec.agent_id)
@@ -362,7 +450,7 @@ pub fn SpaceStore.get_transaction(
     let params: Vec<bsqlite.OwnedVal> = []
     params.push(bsqlite.OwnedVal.text(tx_id))
     let rows = db.query_params(
-        "SELECT t.tx_id, t.slot_id, s.path, t.agent_id, t.role, t.intent, t.base_sha, t.target_ref, t.strategy, t.state, t.touched_files_json, t.public_deltas_json, t.evidence_json, t.landed_sha, t.heartbeat_at, t.created_at, t.updated_at FROM transactions t LEFT JOIN slots s ON s.slot_id = t.slot_id WHERE t.tx_id = ?1",
+        "SELECT ${SELECT_TX_COLS} FROM transactions t LEFT JOIN slots s ON s.slot_id = t.slot_id WHERE t.tx_id = ?1",
         params,
     ) catch { e => fail db_err(e) }
     if rows.is_empty() {
@@ -377,7 +465,7 @@ pub fn SpaceStore.list_live_transactions(
     let db = open_conn(store)?
     defer bsqlite.Database.close(move db)
     let rows = db.query(
-        "SELECT t.tx_id, t.slot_id, s.path, t.agent_id, t.role, t.intent, t.base_sha, t.target_ref, t.strategy, t.state, t.touched_files_json, t.public_deltas_json, t.evidence_json, t.landed_sha, t.heartbeat_at, t.created_at, t.updated_at FROM transactions t LEFT JOIN slots s ON s.slot_id = t.slot_id WHERE t.state IN ('active', 'verifying', 'landing') ORDER BY t.tx_id ASC",
+        "SELECT ${SELECT_TX_COLS} FROM transactions t LEFT JOIN slots s ON s.slot_id = t.slot_id WHERE t.state IN ('active', 'verifying', 'landing') ORDER BY t.tx_id ASC",
     ) catch { e => fail db_err(e) }
     let out: Vec<kite_space.core.TransactionRecord> = []
     let i: u64 = 0u64
@@ -394,7 +482,7 @@ pub fn SpaceStore.list_actionable_transactions(
     let db = open_conn(store)?
     defer bsqlite.Database.close(move db)
     let rows = db.query(
-        "SELECT t.tx_id, t.slot_id, s.path, t.agent_id, t.role, t.intent, t.base_sha, t.target_ref, t.strategy, t.state, t.touched_files_json, t.public_deltas_json, t.evidence_json, t.landed_sha, t.heartbeat_at, t.created_at, t.updated_at FROM transactions t LEFT JOIN slots s ON s.slot_id = t.slot_id WHERE t.state IN ('active', 'verifying', 'landing') OR (t.state = 'stale' AND t.slot_id IS NOT NULL) ORDER BY t.updated_at DESC, t.tx_id ASC",
+        "SELECT ${SELECT_TX_COLS} FROM transactions t LEFT JOIN slots s ON s.slot_id = t.slot_id WHERE t.state IN ('active', 'verifying', 'landing') OR (t.state = 'stale' AND t.slot_id IS NOT NULL) ORDER BY t.updated_at DESC, t.tx_id ASC",
     ) catch { e => fail db_err(e) }
     let out: Vec<kite_space.core.TransactionRecord> = []
     let i: u64 = 0u64
@@ -578,6 +666,161 @@ pub fn SpaceStore.tx_ids_changed_since(
         if !tid.is_empty() {
             out.push(tid)
         }
+        i += 1u64
+    }
+    out
+}
+
+pub fn SpaceStore.set_tx_state(
+    store: SpaceStore,
+    tx_id: str,
+    state: kite_space.core.TxState,
+    landed_sha: Option<str>,
+    clear_slot: bool,
+) needs { std.sys.Fs, std.sys.Clock } fails { kite_space.core.SpaceError } {
+    let now = now_unix_secs()
+    let db = open_conn(store)?
+    defer bsqlite.Database.close(move db)
+    let state_s = state.as_str()
+    db.transaction_immediate { mut db =>
+        let params: Vec<bsqlite.OwnedVal> = []
+        params.push(bsqlite.OwnedVal.text(state_s))
+        params.push(opt_text_param(landed_sha))
+        params.push(bsqlite.OwnedVal.Int(now))
+        params.push(bsqlite.OwnedVal.text(tx_id))
+        if clear_slot {
+            let _ = db.exec_params(
+                "UPDATE transactions SET state = ?1, landed_sha = COALESCE(?2, landed_sha), slot_id = NULL, updated_at = ?3 WHERE tx_id = ?4",
+                params,
+            )?
+        } else {
+            let _ = db.exec_params(
+                "UPDATE transactions SET state = ?1, landed_sha = COALESCE(?2, landed_sha), updated_at = ?3 WHERE tx_id = ?4",
+                params,
+            )?
+        }
+        let st_q = kite_space.core.json_quote(state_s)
+        append_event_tx(mut db, .Some(tx_id.clone()), "tx.${state_s}", "{\"state\":${st_q}}", now)?
+    } catch { e => fail db_err(e) }
+}
+
+pub fn SpaceStore.set_tx_base_sha(
+    store: SpaceStore,
+    tx_id: str,
+    new_base_sha: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { kite_space.core.SpaceError } {
+    let now = now_unix_secs()
+    let db = open_conn(store)?
+    defer bsqlite.Database.close(move db)
+    let params: Vec<bsqlite.OwnedVal> = []
+    params.push(bsqlite.OwnedVal.text(new_base_sha))
+    params.push(bsqlite.OwnedVal.Int(now))
+    params.push(bsqlite.OwnedVal.text(tx_id))
+    let _ = db.exec_params("UPDATE transactions SET base_sha = ?1, updated_at = ?2 WHERE tx_id = ?3", params) catch { e => fail db_err(e) }
+}
+
+pub fn SpaceStore.attach_slot_to_tx(
+    store: SpaceStore,
+    tx_id: str,
+    slot_id: str,
+    slot_index: i64,
+    state: kite_space.core.TxState,
+) needs { std.sys.Fs, std.sys.Clock } fails { kite_space.core.SpaceError } {
+    let now = now_unix_secs()
+    let db = open_conn(store)?
+    defer bsqlite.Database.close(move db)
+    let params: Vec<bsqlite.OwnedVal> = []
+    params.push(bsqlite.OwnedVal.text(slot_id))
+    params.push(bsqlite.OwnedVal.Int(slot_index))
+    params.push(bsqlite.OwnedVal.text(state.as_str()))
+    params.push(bsqlite.OwnedVal.Int(now))
+    params.push(bsqlite.OwnedVal.text(tx_id))
+    let _ = db.exec_params("UPDATE transactions SET slot_id = ?1, slot_index = ?2, state = ?3, heartbeat_at = ?4, updated_at = ?4 WHERE tx_id = ?5", params) catch { e => fail db_err(e) }
+}
+
+pub fn SpaceStore.update_slot_state(
+    store: SpaceStore,
+    slot_id: str,
+    state: kite_space.core.SlotState,
+    base_sha: Option<str>,
+) needs { std.sys.Fs, std.sys.Clock } fails { kite_space.core.SpaceError } {
+    let now = now_unix_secs()
+    let db = open_conn(store)?
+    defer bsqlite.Database.close(move db)
+    let params: Vec<bsqlite.OwnedVal> = []
+    params.push(bsqlite.OwnedVal.text(state.as_str()))
+    params.push(opt_text_param(base_sha))
+    params.push(bsqlite.OwnedVal.Int(now))
+    params.push(bsqlite.OwnedVal.text(slot_id))
+    let _ = db.exec_params("UPDATE slots SET state = ?1, base_sha = COALESCE(?2, base_sha), last_used_at = ?3 WHERE slot_id = ?4", params) catch { e => fail db_err(e) }
+}
+
+pub fn SpaceStore.remove_slot(
+    store: SpaceStore,
+    slot_id: str,
+) needs { std.sys.Fs } fails { kite_space.core.SpaceError } {
+    let db = open_conn(store)?
+    defer bsqlite.Database.close(move db)
+    let params: Vec<bsqlite.OwnedVal> = []
+    params.push(bsqlite.OwnedVal.text(slot_id))
+    let _ = db.exec_params("DELETE FROM slots WHERE slot_id = ?1", params) catch { e => fail db_err(e) }
+}
+
+pub fn SpaceStore.allocate_slot_index(store: SpaceStore) -> i64 needs { std.sys.Fs } fails { kite_space.core.SpaceError } {
+    let db = open_conn(store)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("SELECT COALESCE(MAX(slot_index), 0) + 1 FROM transactions") catch { e => fail db_err(e) }
+    let idx = cell_i64(rows, 0u64, 0u64)
+    if idx < 1i64 { 1i64 } else { idx }
+}
+
+pub fn SpaceStore.generate_unique_slug(store: SpaceStore, seed: str) -> str needs { std.sys.Fs } fails { kite_space.core.SpaceError } {
+    let base = slugify(seed)
+    let db = open_conn(store)?
+    defer bsqlite.Database.close(move db)
+    let params: Vec<bsqlite.OwnedVal> = []
+    params.push(bsqlite.OwnedVal.text(base))
+    let rows = db.query_params("SELECT COUNT(*) FROM transactions WHERE slug = ?1", params) catch { e => fail db_err(e) }
+    if cell_i64(rows, 0u64, 0u64) == 0i64 {
+        return base
+    }
+    let n: u64 = 2u64
+    while n < 100u64 {
+        let cand = "${base}-${n}"
+        let p2: Vec<bsqlite.OwnedVal> = []
+        p2.push(bsqlite.OwnedVal.text(cand))
+        let r2 = db.query_params("SELECT COUNT(*) FROM transactions WHERE slug = ?1", p2) catch { e => fail db_err(e) }
+        if cell_i64(r2, 0u64, 0u64) == 0i64 {
+            return cand
+        }
+        n += 1u64
+    }
+    "${base}-x"
+}
+
+pub fn SpaceStore.tx_state_counts(store: SpaceStore) -> (u64, u64) needs { std.sys.Fs } fails { kite_space.core.SpaceError } {
+    let db = open_conn(store)?
+    defer bsqlite.Database.close(move db)
+    let sr = db.query("SELECT COUNT(*) FROM transactions WHERE state = 'stale'") catch { e => fail db_err(e) }
+    let pr = db.query("SELECT COUNT(*) FROM transactions WHERE state = 'parked'") catch { e => fail db_err(e) }
+    let s = cell_i64(sr, 0u64, 0u64)
+    let p = cell_i64(pr, 0u64, 0u64)
+    (if s > 0i64 { s.to_u64() } else { 0u64 }, if p > 0i64 { p.to_u64() } else { 0u64 })
+}
+
+pub fn SpaceStore.list_claims_for_tx(store: SpaceStore, tx_id: str) -> Vec<kite_space.core.ClaimRecord> needs { std.sys.Fs } fails { kite_space.core.SpaceError } {
+    let db = open_conn(store)?
+    defer bsqlite.Database.close(move db)
+    let params: Vec<bsqlite.OwnedVal> = []
+    params.push(bsqlite.OwnedVal.text(tx_id))
+    let rows = db.query_params(
+        "SELECT claim_id, tx_id, kind, target, mode, note, created_at, expires_at FROM claims WHERE tx_id = ?1 ORDER BY created_at ASC",
+        params,
+    ) catch { e => fail db_err(e) }
+    let out: Vec<kite_space.core.ClaimRecord> = []
+    let i: u64 = 0u64
+    while i < rows.len() {
+        out.push(row_to_claim(rows, i))
         i += 1u64
     }
     out

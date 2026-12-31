@@ -1,0 +1,551 @@
+namespace kite_space.cli
+
+priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    b.push_str(s)
+    b.push_byte(10u8)
+    std.sys.Stdio.write_out(b.view_of()) catch { _ => {} }
+}
+
+priv fn write_stderr_line(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn parse_u64_flag(raw: str, fallback: u64) -> u64 {
+    let t = raw.trim()
+    if t.is_empty() { return fallback }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < t.len() {
+        let b = t.byte(i)
+        if b < 48u8 || b > 57u8 { return fallback }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        i += 1u64
+    }
+    acc
+}
+
+priv fn parse_i64_flag(raw: str, fallback: i64) -> i64 {
+    let t = raw.trim()
+    if t.is_empty() { return fallback }
+    let neg = false
+    let i: u64 = 0u64
+    if t.byte(0u64) == 45u8 {
+        neg = true
+        i = 1u64
+    }
+    let acc: i64 = 0i64
+    while i < t.len() {
+        let b = t.byte(i)
+        if b < 48u8 || b > 57u8 { return fallback }
+        acc = acc * 10i64 + (b - 48u8).to_i64()
+        i += 1u64
+    }
+    if neg { -acc } else { acc }
+}
+
+priv fn collect_args() -> Vec<str> needs { std.sys.Env } {
+    let args: Vec<str> = []
+    let i: u64 = 0u64
+    while i < 256u64 {
+        if std.sys.Env.arg(i) is .Some(a) {
+            args.push(a)
+        } else {
+            break
+        }
+        i += 1u64
+    }
+    args
+}
+
+priv fn next_arg(args: [str], mut i: u64, flag: str) -> str fails { kite_space.core.SpaceError } {
+    if i + 1u64 >= args.len() {
+        fail kite_space.core.SpaceError.invalid("missing value for flag ${flag}")
+    }
+    i += 1u64
+    args[i].clone()
+}
+
+priv fn emit_error(err: kite_space.core.SpaceError) -> u8 needs { std.sys.Stdio } {
+    write_stdout_line(kite_space.core.encode_err(err.code, err.message, "{}"))
+    err.exit_code().to_u8()
+}
+
+priv fn run_bench_cpu(iters: u64) -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    let n = if iters == 0u64 { 100u64 } else { iters }
+
+    // 1. 50-peer Radar formatting
+    let radar_txs: Vec<kite_space.core.RadarTxInput> = []
+    let claims: Vec<kite_space.core.ClaimRecord> = []
+    let ri: u64 = 0u64
+    while ri < 50u64 {
+        radar_txs.push(kite_space.core.RadarTxInput {
+            tx_id: "tx-peer-${ri}"
+            agent_id: "agent-${ri}"
+            role: .Some("worker")
+            intent: "implement feature slice ${ri} with semantic scanning"
+            state: .Active
+            touched_files: ["src/mod_${ri}/lib.rs", "src/mod_${ri}/types.rs"]
+            public_deltas: ["+ src/mod_${ri}/lib.rs:pub fn run_${ri}()"]
+        })
+        claims.push(kite_space.core.ClaimRecord {
+            claim_id: "clm-${ri}"
+            tx_id: "tx-peer-${ri}"
+            kind: .Path
+            target: "src/mod_${ri}/lib.rs"
+            mode: .Write
+            note: .None
+            created_at: 1000i64
+            expires_at: .None
+        })
+        ri += 1u64
+    }
+    let sink: u64 = 0u64
+    let t0 = std.sys.Clock.now()
+    let it: u64 = 0u64
+    while it < n {
+        let snap = kite_space.core.format_radar(it.to_i64(), radar_txs, claims, .Some("tx-peer-0"), .None, .Some(250u64))
+        sink += snap.compact_text.len()
+        it += 1u64
+    }
+    let t_radar_ns = std.sys.Clock.now() - t0
+
+    // 2. 200-file Overlap guard
+    let my_touched: Vec<str> = []
+    let peer_touched: Vec<str> = []
+    let fi: u64 = 0u64
+    while fi < 200u64 {
+        my_touched.push("crates/pkg/src/file_${fi}.rs")
+        peer_touched.push("crates/other/src/file_${fi}.rs")
+        fi += 1u64
+    }
+    peer_touched.push("crates/pkg/src/file_42.rs")
+    let ov_peers: Vec<kite_space.core.OverlapTxInput> = []
+    ov_peers.push(kite_space.core.OverlapTxInput {
+        tx_id: "tx-other"
+        agent_id: "other"
+        touched_files: peer_touched
+        public_deltas: ["pub fn open_store()"]
+    })
+    let t1 = std.sys.Clock.now()
+    let it2: u64 = 0u64
+    while it2 < n {
+        let rep = kite_space.core.detect_overlaps("tx-me", my_touched, [], [], ov_peers, [], [], true)
+        sink += rep.path_overlaps.len()
+        it2 += 1u64
+    }
+    let t_overlap_ns = std.sys.Clock.now() - t1
+
+    // 3. 500-line 5-language Semantic diff+conflict scan
+    let rs_b = std.bytes.Bytes.with_capacity(4096u64)
+    let rs_a = std.bytes.Bytes.with_capacity(4096u64)
+    let li: u64 = 0u64
+    while li < 100u64 {
+        rs_b.push_str("// comment ${li}\npub fn fn_${li}(x: i32) -> i32 { x }\n")
+        rs_a.push_str("// comment ${li}\npub fn fn_${li}(x: i64) -> i64 { x }\n")
+        li += 1u64
+    }
+    let before_rs = std.bytes.Bytes.into_str(move rs_b) catch { Malformed => "" }
+    let after_rs = std.bytes.Bytes.into_str(move rs_a) catch { Malformed => "" }
+    let peer_files: Vec<(str, str)> = [("src/caller.rs", "fn main() { let _ = fn_10(1); let _ = fn_42(2); }")]
+    let t2 = std.sys.Clock.now()
+    let it3: u64 = 0u64
+    while it3 < n {
+        let ds = kite_space.core.diff_exports("src/lib.rs", before_rs, after_rs)
+        let cs = kite_space.core.detect_symbol_conflicts(ds, peer_files)
+        sink += ds.len() + cs.len()
+        it3 += 1u64
+    }
+    let t_sem_ns = std.sys.Clock.now() - t2
+
+    // 4. JSON envelope + MCP JSON-RPC dispatch
+    let mcp_line = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\",\"params\":{}}"
+    let t3 = std.sys.Clock.now()
+    let it4: u64 = 0u64
+    while it4 < n {
+        let env = kite_space.core.encode_ok("radar", "{\"latestSeq\":42,\"peers\":[]}")
+        sink += env.len()
+        if (kite_space.core.mcp_parse_request(mcp_line) catch { _ => .None }) is .Some(req) {
+            if kite_space.core.mcp_dispatch_pure(req) is .Some(resp) {
+                sink += resp.len()
+            }
+        }
+        it4 += 1u64
+    }
+    let t_mcp_ns = std.sys.Clock.now() - t3
+
+    let data = "{\"iters\":${n},\"checksum\":${sink},\"radar50PeersNs\":${t_radar_ns},\"overlap200FilesNs\":${t_overlap_ns},\"semanticDiffConflictNs\":${t_sem_ns},\"jsonMcpDispatchNs\":${t_mcp_ns}}"
+    write_stdout_line(kite_space.core.encode_ok("bench-cpu", data))
+    0u8
+}
+
+priv fn run_mcp_stdio(repo_dir: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let eng = kite_space.runtime.SpaceEngine.open(repo_dir) catch { e => return emit_error(e) }
+    let buf = std.bytes.Bytes.with_capacity(65536u64)
+    let _ = std.sys.Stdio.read_in(mut buf) catch { _ => return 0u8 }
+    let input = std.bytes.Bytes.into_str(move buf) catch { Malformed => return 1u8 }
+    let at: u64 = 0u64
+    while at < input.len() {
+        let start = at
+        let end = std.bytes.next_line(input, mut at)
+        let lv: view str = input[start..end]
+        let line = lv.trim()
+        if !line.is_empty() {
+            let req_opt = kite_space.core.mcp_parse_request(line) catch { _ => {
+                write_stdout_line(kite_space.core.mcp_err_response("null", kite_space.core.JSONRPC_PARSE_ERROR, "parse error"))
+                continue
+            } }
+            if req_opt is .Some(req) {
+                if !req.is_notification {
+                    if kite_space.core.mcp_dispatch_pure(req) is .Some(pure_resp) {
+                        write_stdout_line(pure_resp)
+                    } else if req.method == "resources/read" {
+                        let res = eng.radar_json(.None, .None, .None) catch { e => {
+                            write_stdout_line(kite_space.core.mcp_err_response(req.id_json, kite_space.core.JSONRPC_INTERNAL_ERROR, e.message))
+                            continue
+                        } }
+                        let (_, compact) = res
+                        write_stdout_line(kite_space.core.mcp_ok_response(req.id_json, "{\"contents\":[{\"uri\":\"kitespace://radar\",\"mimeType\":\"text/plain\",\"text\":${kite_space.core.json_quote(compact)}}]}"))
+                    } else {
+                        write_stdout_line(kite_space.core.mcp_err_response(req.id_json, kite_space.core.JSONRPC_METHOD_NOT_FOUND, "method not found: ${req.method}"))
+                    }
+                }
+            }
+        }
+    }
+    0u8
+}
+
+priv fn dispatch_cli() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let raw_args = collect_args()
+    let repo_dir = "."
+    let json_flag = false
+    let rest: Vec<str> = []
+
+    let i: u64 = 0u64
+    while i < raw_args.len() {
+        let a = raw_args[i]
+        if a == "--repo" {
+            repo_dir = next_arg(raw_args, mut i, "--repo") catch { e => return emit_error(e) }
+        } else if a == "--json" {
+            json_flag = true
+        } else if a == "--help" || a == "-h" {
+            write_stdout_line("kite-space-blood 0.1.0 (Blood v0.0.28 Track B)\nCommands: probe, begin, claim, unclaim, sync, radar, inspect, check-overlap, verify, land, abort, pool, up, ls, park, resume, doctor, hook, mcp, bench-cpu")
+            return 0u8
+        } else if a == "--version" || a == "-V" {
+            write_stdout_line("kite-space-blood 0.1.0")
+            return 0u8
+        } else {
+            rest.push(a.clone())
+        }
+        i += 1u64
+    }
+
+    if rest.is_empty() {
+        return emit_error(kite_space.core.SpaceError.invalid("missing command (use --help)"))
+    }
+    let cmd = rest[0u64]
+
+    if cmd == "bench-cpu" {
+        let iters: u64 = 100u64
+        let j: u64 = 1u64
+        while j < rest.len() {
+            if rest[j] == "--iters" {
+                let v = next_arg(rest, mut j, "--iters") catch { e => return emit_error(e) }
+                iters = parse_u64_flag(v, 100u64)
+            }
+            j += 1u64
+        }
+        return run_bench_cpu(iters)
+    }
+
+    if cmd == "mcp" {
+        return run_mcp_stdio(repo_dir)
+    }
+
+    let eng = kite_space.runtime.SpaceEngine.open(repo_dir) catch { e => return emit_error(e) }
+
+    if cmd == "probe" {
+        let data = eng.probe_json() catch { e => return emit_error(e) }
+        write_stdout_line(kite_space.core.encode_ok("probe", data))
+        return 0u8
+    }
+
+    if cmd == "begin" || cmd == "up" {
+        let agent = if cmd == "up" { "dev" } else { "" }
+        let intent = if cmd == "up" { "workspace" } else { "" }
+        let role_opt: Option<str> = .None
+        let base_opt: Option<str> = .None
+        let target_opt: Option<str> = .None
+        let scopes: Vec<str> = []
+        let strat_opt: Option<kite_space.core.Strategy> = .None
+        let j: u64 = 1u64
+        while j < rest.len() {
+            let f = rest[j]
+            if f == "--agent" { agent = next_arg(rest, mut j, f) catch { e => return emit_error(e) } }
+            else if f == "--intent" { intent = next_arg(rest, mut j, f) catch { e => return emit_error(e) } }
+            else if f == "--role" { role_opt = .Some(next_arg(rest, mut j, f) catch { e => return emit_error(e) }) }
+            else if f == "--base" { base_opt = .Some(next_arg(rest, mut j, f) catch { e => return emit_error(e) }) }
+            else if f == "--target" { target_opt = .Some(next_arg(rest, mut j, f) catch { e => return emit_error(e) }) }
+            else if f == "--scope" { scopes.push(next_arg(rest, mut j, f) catch { e => return emit_error(e) }) }
+            else if f == "--strategy" {
+                let sv = next_arg(rest, mut j, f) catch { e => return emit_error(e) }
+                let .Some(st) = kite_space.core.Strategy.parse_opt(sv) else {
+                    return emit_error(kite_space.core.SpaceError.invalid("invalid strategy: '${sv}'"))
+                }
+                strat_opt = .Some(st)
+            } else if cmd == "up" && !f.starts_with("-") {
+                intent = f.clone()
+            }
+            j += 1u64
+        }
+        let b = eng.begin(agent, intent, role_opt, base_opt, target_opt, scopes, strat_opt) catch { e => return emit_error(e) }
+        write_stdout_line(kite_space.core.encode_ok(cmd, kite_space.runtime.encode_begin_json(b)))
+        return 0u8
+    }
+
+    if cmd == "hook" {
+        if rest.len() >= 2u64 && rest[1u64] == "claude-worktree-create" {
+            let name = "claude-wt"
+            let j: u64 = 2u64
+            while j < rest.len() {
+                if rest[j] == "--name" {
+                    name = next_arg(rest, mut j, "--name") catch { e => return emit_error(e) }
+                }
+                j += 1u64
+            }
+            let b = eng.begin("claude", name, .Some("hook"), .None, .None, [], .None) catch { e => {
+                write_stderr_line(e.message)
+                return e.exit_code().to_u8()
+            } }
+            // STRICT contract: raw workspace directory path ONLY on stdout!
+            write_stdout_line(b.workspace_path)
+            return 0u8
+        }
+        return emit_error(kite_space.core.SpaceError.invalid("unknown hook subcommand"))
+    }
+
+    if cmd == "claim" {
+        if rest.len() < 2u64 { return emit_error(kite_space.core.SpaceError.invalid("claim requires <tx-id>")) }
+        let tx_id = rest[1u64]
+        let kind: kite_space.core.ClaimKind = .Path
+        let target = ""
+        let mode: kite_space.core.ClaimMode = .Write
+        let note_opt: Option<str> = .None
+        let j: u64 = 2u64
+        while j < rest.len() {
+            let f = rest[j]
+            if f == "--path" { kind = .Path; target = next_arg(rest, mut j, f) catch { e => return emit_error(e) } }
+            else if f == "--glob" { kind = .Glob; target = next_arg(rest, mut j, f) catch { e => return emit_error(e) } }
+            else if f == "--symbol" { kind = .Symbol; target = next_arg(rest, mut j, f) catch { e => return emit_error(e) } }
+            else if f == "--mode" {
+                let mv = next_arg(rest, mut j, f) catch { e => return emit_error(e) }
+                let .Some(m) = kite_space.core.ClaimMode.parse(mv) else {
+                    return emit_error(kite_space.core.SpaceError.invalid("invalid claim mode: '${mv}'"))
+                }
+                mode = m
+            } else if f == "--note" { note_opt = .Some(next_arg(rest, mut j, f) catch { e => return emit_error(e) }) }
+            j += 1u64
+        }
+        let data = eng.claim_json(tx_id, kind, target, mode, note_opt) catch { e => return emit_error(e) }
+        write_stdout_line(kite_space.core.encode_ok("claim", data))
+        return 0u8
+    }
+
+    if cmd == "unclaim" {
+        if rest.len() < 3u64 { return emit_error(kite_space.core.SpaceError.invalid("unclaim requires <tx-id> <claim-id>")) }
+        let data = eng.unclaim_json(rest[1u64], rest[2u64]) catch { e => return emit_error(e) }
+        write_stdout_line(kite_space.core.encode_ok("unclaim", data))
+        return 0u8
+    }
+
+    if cmd == "sync" {
+        if rest.len() < 2u64 { return emit_error(kite_space.core.SpaceError.invalid("sync requires <tx-id>")) }
+        let deltas: Vec<str> = []
+        let j: u64 = 2u64
+        while j < rest.len() {
+            if rest[j] == "--delta" { deltas.push(next_arg(rest, mut j, "--delta") catch { e => return emit_error(e) }) }
+            j += 1u64
+        }
+        let data = eng.sync_json(rest[1u64], deltas) catch { e => return emit_error(e) }
+        write_stdout_line(kite_space.core.encode_ok("sync", data))
+        return 0u8
+    }
+
+    if cmd == "radar" {
+        let exclude_opt: Option<str> = .None
+        let since_opt: Option<i64> = .None
+        let max_tok_opt: Option<u64> = .None
+        let fmt = if json_flag { "json" } else { "text" }
+        let j: u64 = 1u64
+        while j < rest.len() {
+            let f = rest[j]
+            if f == "--exclude" { exclude_opt = .Some(next_arg(rest, mut j, f) catch { e => return emit_error(e) }) }
+            else if f == "--since" { since_opt = .Some(parse_i64_flag(next_arg(rest, mut j, f) catch { e => return emit_error(e) }, 0i64)) }
+            else if f == "--max-tokens" { max_tok_opt = .Some(parse_u64_flag(next_arg(rest, mut j, f) catch { e => return emit_error(e) }, 250u64)) }
+            else if f == "--format" { fmt = next_arg(rest, mut j, f) catch { e => return emit_error(e) } }
+            j += 1u64
+        }
+        let (data, compact) = eng.radar_json(exclude_opt, since_opt, max_tok_opt) catch { e => return emit_error(e) }
+        if json_flag || fmt == "json" {
+            write_stdout_line(kite_space.core.encode_ok("radar", data))
+        } else {
+            write_stdout_line(compact)
+        }
+        return 0u8
+    }
+
+    if cmd == "inspect" {
+        if rest.len() < 2u64 { return emit_error(kite_space.core.SpaceError.invalid("inspect requires <tx-id>")) }
+        let file_opt: Option<str> = .None
+        let diff_mode = false
+        let max_bytes_opt: Option<u64> = .None
+        let j: u64 = 2u64
+        while j < rest.len() {
+            let f = rest[j]
+            if f == "--file" { file_opt = .Some(next_arg(rest, mut j, f) catch { e => return emit_error(e) }) }
+            else if f == "--diff" { diff_mode = true }
+            else if f == "--max-bytes" { max_bytes_opt = .Some(parse_u64_flag(next_arg(rest, mut j, f) catch { e => return emit_error(e) }, 16384u64)) }
+            j += 1u64
+        }
+        let data = eng.inspect_json(rest[1u64], file_opt, diff_mode, max_bytes_opt) catch { e => return emit_error(e) }
+        write_stdout_line(kite_space.core.encode_ok("inspect", data))
+        return 0u8
+    }
+
+    if cmd == "check-overlap" {
+        if rest.len() < 2u64 { return emit_error(kite_space.core.SpaceError.invalid("check-overlap requires <tx-id>")) }
+        let paths: Vec<str> = []
+        let pre_land = false
+        let j: u64 = 2u64
+        while j < rest.len() {
+            let f = rest[j]
+            if f == "--path" { paths.push(next_arg(rest, mut j, f) catch { e => return emit_error(e) }) }
+            else if f == "--pre-land" { pre_land = true }
+            j += 1u64
+        }
+        let (data, sev) = eng.check_overlap_json(rest[1u64], paths, pre_land) catch { e => return emit_error(e) }
+        write_stdout_line(kite_space.core.encode_ok("check-overlap", data))
+        if pre_land && sev == .ConflictLikely {
+            return kite_space.core.EXIT_CONFLICT.to_u8()
+        }
+        return 0u8
+    }
+
+    if cmd == "verify" {
+        if rest.len() < 2u64 { return emit_error(kite_space.core.SpaceError.invalid("verify requires <tx-id>")) }
+        let check = ""
+        let exit_code: i32 = 0i32
+        let cmd_opt: Option<str> = .None
+        let digest_opt: Option<str> = .None
+        let j: u64 = 2u64
+        while j < rest.len() {
+            let f = rest[j]
+            if f == "--check" { check = next_arg(rest, mut j, f) catch { e => return emit_error(e) } }
+            else if f == "--exit-code" { exit_code = parse_i64_flag(next_arg(rest, mut j, f) catch { e => return emit_error(e) }, 1i64).to_i32() }
+            else if f == "--command" { cmd_opt = .Some(next_arg(rest, mut j, f) catch { e => return emit_error(e) }) }
+            else if f == "--digest" { digest_opt = .Some(next_arg(rest, mut j, f) catch { e => return emit_error(e) }) }
+            j += 1u64
+        }
+        let data = eng.verify_json(rest[1u64], check, exit_code, cmd_opt, digest_opt) catch { e => return emit_error(e) }
+        write_stdout_line(kite_space.core.encode_ok("verify", data))
+        return 0u8
+    }
+
+    if cmd == "land" {
+        if rest.len() < 2u64 { return emit_error(kite_space.core.SpaceError.invalid("land requires <tx-id>")) }
+        let target_opt: Option<str> = .None
+        let msg_opt: Option<str> = .None
+        let req_ev = false
+        let dry_run = false
+        let keep_slot = false
+        let j: u64 = 2u64
+        while j < rest.len() {
+            let f = rest[j]
+            if f == "--target" { target_opt = .Some(next_arg(rest, mut j, f) catch { e => return emit_error(e) }) }
+            else if f == "--message" { msg_opt = .Some(next_arg(rest, mut j, f) catch { e => return emit_error(e) }) }
+            else if f == "--require-evidence" { req_ev = true }
+            else if f == "--dry-run" { dry_run = true }
+            else if f == "--keep-slot" { keep_slot = true }
+            j += 1u64
+        }
+        let data = eng.land_json(rest[1u64], target_opt, msg_opt, req_ev, dry_run, keep_slot) catch { e => return emit_error(e) }
+        write_stdout_line(kite_space.core.encode_ok("land", data))
+        return 0u8
+    }
+
+    if cmd == "abort" {
+        if rest.len() < 2u64 { return emit_error(kite_space.core.SpaceError.invalid("abort requires <tx-id>")) }
+        let discard = false
+        let j: u64 = 2u64
+        while j < rest.len() {
+            if rest[j] == "--discard-dirty" { discard = true }
+            j += 1u64
+        }
+        let data = eng.abort_json(rest[1u64], discard) catch { e => return emit_error(e) }
+        write_stdout_line(kite_space.core.encode_ok("abort", data))
+        return 0u8
+    }
+
+    if cmd == "pool" {
+        let sub = if rest.len() >= 2u64 { rest[1u64] } else { "status" }
+        if sub == "status" {
+            let data = eng.pool_status_json() catch { e => return emit_error(e) }
+            write_stdout_line(kite_space.core.encode_ok("pool", data))
+            return 0u8
+        } else if sub == "warm" {
+            let count: u64 = 1u64
+            let j: u64 = 2u64
+            while j < rest.len() {
+                if rest[j] == "--count" { count = parse_u64_flag(next_arg(rest, mut j, "--count") catch { e => return emit_error(e) }, 1u64) }
+                j += 1u64
+            }
+            let data = eng.pool_warm_json(count) catch { e => return emit_error(e) }
+            write_stdout_line(kite_space.core.encode_ok("pool", data))
+            return 0u8
+        } else if sub == "prune" {
+            let stale: i64 = 3600i64
+            let j: u64 = 2u64
+            while j < rest.len() {
+                if rest[j] == "--stale-secs" { stale = parse_i64_flag(next_arg(rest, mut j, "--stale-secs") catch { e => return emit_error(e) }, 3600i64) }
+                j += 1u64
+            }
+            let data = eng.pool_prune_json(stale) catch { e => return emit_error(e) }
+            write_stdout_line(kite_space.core.encode_ok("pool", data))
+            return 0u8
+        }
+        return emit_error(kite_space.core.SpaceError.invalid("unknown pool subcommand: '${sub}'"))
+    }
+
+    if cmd == "ls" {
+        let data = eng.list_json() catch { e => return emit_error(e) }
+        write_stdout_line(kite_space.core.encode_ok("ls", data))
+        return 0u8
+    }
+
+    if cmd == "park" {
+        if rest.len() < 2u64 { return emit_error(kite_space.core.SpaceError.invalid("park requires <tx-id>")) }
+        let data = eng.park_json(rest[1u64]) catch { e => return emit_error(e) }
+        write_stdout_line(kite_space.core.encode_ok("park", data))
+        return 0u8
+    }
+
+    if cmd == "resume" {
+        if rest.len() < 2u64 { return emit_error(kite_space.core.SpaceError.invalid("resume requires <tx-id>")) }
+        let data = eng.resume_json(rest[1u64]) catch { e => return emit_error(e) }
+        write_stdout_line(kite_space.core.encode_ok("resume", data))
+        return 0u8
+    }
+
+    if cmd == "doctor" {
+        let data = eng.doctor_json() catch { e => return emit_error(e) }
+        write_stdout_line(kite_space.core.encode_ok("doctor", data))
+        return 0u8
+    }
+
+    emit_error(kite_space.core.SpaceError.invalid("unknown command: '${cmd}'"))
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    dispatch_cli()
+}

@@ -1,0 +1,101 @@
+namespace kite_space.core
+
+// Pure JSON-RPC 2.0 MCP definitions and codecs for KiteSpace Blood.
+pub const MCP_PROTOCOL_VERSION: str = "2024-11-05"
+pub const JSONRPC_PARSE_ERROR: i64 = -32700i64
+pub const JSONRPC_INVALID_REQUEST: i64 = -32600i64
+pub const JSONRPC_METHOD_NOT_FOUND: i64 = -32601i64
+pub const JSONRPC_INVALID_PARAMS: i64 = -32602i64
+pub const JSONRPC_INTERNAL_ERROR: i64 = -32603i64
+
+pub struct McpRequest {
+    pub id_json: str
+    pub is_notification: bool
+    pub method: str
+    pub params_json: str
+}
+
+pub fn mcp_parse_request(raw: str) -> Option<McpRequest> fails { SpaceError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let val = std.json.Value.parse(trimmed) catch { std.json.Bad =>
+        fail SpaceError.invalid("invalid JSON-RPC payload")
+    }
+    if !val.is_object() {
+        fail SpaceError.invalid("JSON-RPC message must be an object")
+    }
+    let method_str = if val.get_view("method") is .Some(mv) {
+        if mv.as_str_view() is .Some(ms) { ms.to_owned() } else { "" }
+    } else { "" }
+    if method_str.is_empty() {
+        fail SpaceError.invalid("missing method field")
+    }
+    let id_json = if val.get_view("id") is .Some(iv) {
+        iv.encode()
+    } else {
+        ""
+    }
+    let is_notif = id_json.is_empty() || method_str.starts_with("notifications/")
+    let params_json = if val.get_view("params") is .Some(pv) {
+        pv.encode()
+    } else {
+        "{}"
+    }
+    .Some(McpRequest {
+        id_json: id_json
+        is_notification: is_notif
+        method: method_str
+        params_json: params_json
+    })
+}
+
+pub fn mcp_ok_response(id_json: str, result_json: str) -> str {
+    let id_tok = if id_json.is_empty() { "null" } else { id_json }
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_tok},\"result\":${result_json}}"
+}
+
+pub fn mcp_err_response(id_json: str, code: i64, message: str) -> str {
+    let id_tok = if id_json.is_empty() { "null" } else { id_json }
+    let mq = json_quote(message)
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_tok},\"error\":{\"code\":${code},\"message\":${mq}}}"
+}
+
+pub fn mcp_tool_ok(payload_json: str) -> str {
+    let text_q = json_quote(payload_json)
+    "{\"content\":[{\"type\":\"text\",\"text\":${text_q}}],\"structuredContent\":${payload_json},\"isError\":false}"
+}
+
+pub fn mcp_tool_err(message: str) -> str {
+    let text_q = json_quote(message)
+    "{\"content\":[{\"type\":\"text\",\"text\":${text_q}}],\"isError\":true}"
+}
+
+pub fn mcp_initialize_result(version: str) -> str {
+    let pv = json_quote(MCP_PROTOCOL_VERSION)
+    let vq = json_quote(version)
+    "{\"protocolVersion\":${pv},\"capabilities\":{\"tools\":{},\"resources\":{}},\"serverInfo\":{\"name\":\"kite-space-blood-mcp\",\"version\":${vq}}}"
+}
+
+// Compact 6-tool core profile matching Rust crates/kite-space-mcp/src/protocol.rs.
+pub fn mcp_tools_list_result() -> str {
+    "{\"tools\":[{\"name\":\"space_begin\",\"description\":\"Start an isolated workspace transaction.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"agent_id\",\"intent\"],\"properties\":{\"agent_id\":{\"type\":\"string\"},\"intent\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"base_ref\":{\"type\":\"string\"},\"target_ref\":{\"type\":\"string\"},\"scope\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"strategy\":{\"type\":\"string\"},\"deps\":{\"type\":\"string\"},\"repo\":{\"type\":\"string\"}}}},{\"name\":\"space_status\",\"description\":\"Query radar, overlap, probe, or warm pool status.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"mode\"],\"properties\":{\"mode\":{\"type\":\"string\",\"enum\":[\"radar\",\"overlap\",\"probe\",\"pool\"]},\"tx_id\":{\"type\":\"string\"},\"exclude_tx\":{\"type\":\"string\"},\"since_seq\":{\"type\":\"integer\"},\"max_tokens\":{\"type\":\"integer\"},\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"pre_land\":{\"type\":\"boolean\"},\"repo\":{\"type\":\"string\"}}}},{\"name\":\"space_claim\",\"description\":\"Claim, unclaim, or sync touched paths and public deltas.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"action\",\"tx_id\"],\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"claim\",\"unclaim\",\"sync\"]},\"tx_id\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"target\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\"},\"note\":{\"type\":\"string\"},\"claim_id\":{\"type\":\"string\"},\"deltas\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"repo\":{\"type\":\"string\"}}}},{\"name\":\"space_inspect\",\"description\":\"Read a peer summary, diff, or bounded file slice.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"tx_id\",\"mode\"],\"properties\":{\"tx_id\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"summary\",\"diff\",\"file\"]},\"path\":{\"type\":\"string\"},\"start_line\":{\"type\":\"integer\"},\"end_line\":{\"type\":\"integer\"},\"max_bytes\":{\"type\":\"integer\"},\"repo\":{\"type\":\"string\"}}}},{\"name\":\"space_verify\",\"description\":\"Attach verification evidence to a transaction.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"tx_id\",\"check\",\"exit_code\"],\"properties\":{\"tx_id\":{\"type\":\"string\"},\"check\":{\"type\":\"string\"},\"exit_code\":{\"type\":\"integer\"},\"command\":{\"type\":\"string\"},\"digest\":{\"type\":\"string\"},\"repo\":{\"type\":\"string\"}}}},{\"name\":\"space_land\",\"description\":\"Land or abort a transaction.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"action\",\"tx_id\"],\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"land\",\"abort\"]},\"tx_id\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\"},\"target_ref\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"require_evidence\":{\"type\":\"boolean\"},\"dry_run\":{\"type\":\"boolean\"},\"keep_slot\":{\"type\":\"boolean\"},\"discard_dirty\":{\"type\":\"boolean\"},\"repo\":{\"type\":\"string\"}}}}]}"
+}
+
+pub fn mcp_resources_list_result() -> str {
+    "{\"resources\":[{\"uri\":\"kitespace://radar\",\"name\":\"KiteSpace Radar\",\"description\":\"Compact Level 0 peer activity radar.\",\"mimeType\":\"text/plain\"},{\"uri\":\"kitespace://probe\",\"name\":\"KiteSpace Probe\",\"description\":\"Repository probe capabilities and warm-pool status.\",\"mimeType\":\"application/json\"}]}"
+}
+
+pub fn mcp_dispatch_pure(req: McpRequest) -> Option<str> {
+    if req.is_notification {
+        return .None
+    }
+    match req.method {
+        "initialize" => .Some(mcp_ok_response(req.id_json, mcp_initialize_result("0.1.0-blood")))
+        "ping" => .Some(mcp_ok_response(req.id_json, "{}"))
+        "tools/list" => .Some(mcp_ok_response(req.id_json, mcp_tools_list_result()))
+        "resources/list" => .Some(mcp_ok_response(req.id_json, mcp_resources_list_result()))
+        _ => .None
+    }
+}

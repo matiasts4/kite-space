@@ -1,0 +1,1092 @@
+namespace kite_space.runtime
+
+// Full KiteSpace Blood execution engine (Track B TB.2).
+
+priv const ZERO_OID: str = "0000000000000000000000000000000000000000"
+
+pub struct SpaceEngine {
+    pub repo_root: str
+    pub git_common_dir: str
+    pub state_dir: str
+    pub store: kite_space.store.SpaceStore
+}
+
+pub fn SpaceEngine.open(dir: str) -> SpaceEngine needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { kite_space.core.SpaceError } {
+    let (common, root) = resolve_repo_paths(dir)?
+    let state_dir = join_path(common, "kite-space")
+    let store = kite_space.store.SpaceStore.open(state_dir)?
+    SpaceEngine {
+        repo_root: root
+        git_common_dir: common
+        state_dir: state_dir
+        store: store
+    }
+}
+
+priv fn load_repo_config(repo_root: str) -> Option<kite_space.core.SpaceConfig> needs { std.sys.Fs } {
+    let cfg_path = join_path(repo_root, ".kitespace.toml")
+    if !is_file(cfg_path) {
+        return .None
+    }
+    let .Some(src) = read_text_opt(cfg_path) else {
+        return .None
+    }
+    .Some(kite_space.core.parse_space_config(src))
+}
+
+priv fn detect_package_managers(repo_root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if is_file(join_path(repo_root, "pnpm-lock.yaml")) { out.push("pnpm") }
+    if is_file(join_path(repo_root, "bun.lock")) || is_file(join_path(repo_root, "bun.lockb")) { out.push("bun") }
+    if is_file(join_path(repo_root, "package-lock.json")) || is_file(join_path(repo_root, "package.json")) { out.push("npm") }
+    if is_file(join_path(repo_root, "uv.lock")) || is_file(join_path(repo_root, "pyproject.toml")) { out.push("uv") }
+    if is_file(join_path(repo_root, "Cargo.toml")) || is_file(join_path(join_path(repo_root, "src-tauri"), "Cargo.toml")) { out.push("cargo") }
+    out
+}
+
+priv fn resolve_shared_cargo_target(repo_root: str) -> Option<str> needs { std.sys.Fs } {
+    if is_file(join_path(join_path(repo_root, "src-tauri"), "Cargo.toml")) {
+        .Some(join_path(join_path(repo_root, "src-tauri"), "target"))
+    } else if is_file(join_path(repo_root, "Cargo.toml")) {
+        .Some(join_path(repo_root, "target"))
+    } else {
+        .None
+    }
+}
+
+priv fn copy_confined_env_files(repo_root: str, slot_path: str) needs { std.sys.Fs } {
+    let names: Vec<str> = [".env", ".env.local"]
+    let i: u64 = 0u64
+    while i < names.len() {
+        let rel = names[i]
+        let src = join_path(repo_root, rel)
+        let dst = join_path(slot_path, rel)
+        if is_file(src) && !is_symlink(src) && !path_exists(dst) {
+            let _ = std.sys.Fs.copy_file(src, dst) catch { _ => 0u64 }
+        }
+        i += 1u64
+    }
+}
+
+priv fn build_slot_env_json(repo_root: str, state_dir: str, tx_id: str, slot_index: i64, cfg: Option<kite_space.core.SpaceConfig>) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{")
+    out.push_str("\"KITE_SPACE_TX_ID\":")
+    out.push_str(kite_space.core.json_quote(tx_id))
+    out.push_str(",\"KITE_SPACE_SLOT_INDEX\":")
+    out.push_str(kite_space.core.json_quote("${slot_index}"))
+    out.push_str(",\"KITE_SPACE_STATE_DIR\":")
+    out.push_str(kite_space.core.json_quote(state_dir))
+    let offset = slot_index * 10i64
+    out.push_str(",\"KITE_SPACE_PORT_OFFSET\":")
+    out.push_str(kite_space.core.json_quote("${offset}"))
+    if cfg is .Some(c) {
+        let i: u64 = 0u64
+        while i < c.ports.len() {
+            let pe = c.ports[i]
+            let port_val = pe.port.to_i64() + offset
+            let upper = pe.name.replace("-", "_").replace(".", "_")
+            out.push_str(",\"PORT_")
+            out.push_str(upper)
+            out.push_str("\":")
+            out.push_str(kite_space.core.json_quote("${port_val}"))
+            i += 1u64
+        }
+    }
+    out.push_str("}")
+    std.bytes.Bytes.into_str(move out) catch { Malformed => "{}" }
+}
+
+pub fn encode_tx_json(tx: kite_space.core.TransactionRecord) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"schemaVersion\":")
+    out.push_str(kite_space.core.json_quote(tx.schema_version))
+    out.push_str(",\"txId\":")
+    out.push_str(kite_space.core.json_quote(tx.tx_id))
+    if tx.slot_id is .Some(sid) {
+        out.push_str(",\"slotId\":")
+        out.push_str(kite_space.core.json_quote(sid))
+    }
+    if tx.workspace_path is .Some(wp) {
+        out.push_str(",\"workspacePath\":")
+        out.push_str(kite_space.core.json_quote(wp))
+    }
+    if tx.slug is .Some(sl) {
+        out.push_str(",\"slug\":")
+        out.push_str(kite_space.core.json_quote(sl))
+    }
+    if tx.slot_index is .Some(sidx) {
+        out.push_str(",\"slotIndex\":")
+        out.push_i64(sidx)
+    }
+    if tx.parent_tx_id is .Some(ptid) {
+        out.push_str(",\"parentTxId\":")
+        out.push_str(kite_space.core.json_quote(ptid))
+    }
+    out.push_str(",\"agentId\":")
+    out.push_str(kite_space.core.json_quote(tx.agent_id))
+    if tx.role is .Some(r) {
+        out.push_str(",\"role\":")
+        out.push_str(kite_space.core.json_quote(r))
+    }
+    out.push_str(",\"intent\":")
+    out.push_str(kite_space.core.json_quote(tx.intent))
+    out.push_str(",\"baseSha\":")
+    out.push_str(kite_space.core.json_quote(tx.base_sha))
+    out.push_str(",\"targetRef\":")
+    out.push_str(kite_space.core.json_quote(tx.target_ref))
+    out.push_str(",\"strategy\":")
+    out.push_str(kite_space.core.json_quote(tx.strategy.as_str()))
+    out.push_str(",\"state\":")
+    out.push_str(kite_space.core.json_quote(tx.state.as_str()))
+    out.push_str(",\"touchedFiles\":")
+    out.push_str(kite_space.core.encode_str_list_json(tx.touched_files))
+    out.push_str(",\"publicDeltas\":")
+    out.push_str(kite_space.core.encode_str_list_json(tx.public_deltas))
+    out.push_str(",\"evidence\":")
+    out.push_str(kite_space.core.encode_evidence_list_json(tx.evidence))
+    if tx.landed_sha is .Some(ls) {
+        out.push_str(",\"landedSha\":")
+        out.push_str(kite_space.core.json_quote(ls))
+    }
+    out.push_str(",\"heartbeatAt\":")
+    out.push_i64(tx.heartbeat_at)
+    out.push_str(",\"createdAt\":")
+    out.push_i64(tx.created_at)
+    out.push_str(",\"updatedAt\":")
+    out.push_i64(tx.updated_at)
+    out.push_str("}")
+    std.bytes.Bytes.into_str(move out) catch { Malformed => "{}" }
+}
+
+pub fn encode_slot_json(s: kite_space.core.SlotRecord) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"slotId\":")
+    out.push_str(kite_space.core.json_quote(s.slot_id))
+    out.push_str(",\"path\":")
+    out.push_str(kite_space.core.json_quote(s.path))
+    out.push_str(",\"strategy\":")
+    out.push_str(kite_space.core.json_quote(s.strategy.as_str()))
+    out.push_str(",\"state\":")
+    out.push_str(kite_space.core.json_quote(s.state.as_str()))
+    if s.base_sha is .Some(b) {
+        out.push_str(",\"baseSha\":")
+        out.push_str(kite_space.core.json_quote(b))
+    }
+    out.push_str(",\"lastUsedAt\":")
+    out.push_i64(s.last_used_at)
+    out.push_str("}")
+    std.bytes.Bytes.into_str(move out) catch { Malformed => "{}" }
+}
+
+pub fn SpaceEngine.probe_json(eng: SpaceEngine) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { kite_space.core.SpaceError } {
+    let (warm, active) = eng.store.counts()?
+    let fs_name = detect_filesystem_name(eng.state_dir)
+    let (rec_strat, avail) = compute_strategies(fs_name)
+    let avail_strs: Vec<str> = []
+    let i: u64 = 0u64
+    while i < avail.len() {
+        avail_strs.push(avail[i].as_str())
+        i += 1u64
+    }
+    let pms = detect_package_managers(eng.repo_root)
+    let cargo_target = resolve_shared_cargo_target(eng.repo_root)
+    let git_ver = resolve_git_version(eng.repo_root)
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"repoRoot\":")
+    out.push_str(kite_space.core.json_quote(eng.repo_root))
+    out.push_str(",\"gitCommonDir\":")
+    out.push_str(kite_space.core.json_quote(eng.git_common_dir))
+    out.push_str(",\"stateDir\":")
+    out.push_str(kite_space.core.json_quote(eng.state_dir))
+    out.push_str(",\"os\":")
+    out.push_str(kite_space.core.json_quote(detect_os_name()))
+    out.push_str(",\"filesystem\":")
+    out.push_str(kite_space.core.json_quote(fs_name))
+    out.push_str(",\"gitVersion\":")
+    out.push_str(kite_space.core.json_quote(git_ver))
+    out.push_str(",\"recommendedStrategy\":")
+    out.push_str(kite_space.core.json_quote(rec_strat.as_str()))
+    out.push_str(",\"availableStrategies\":")
+    out.push_str(kite_space.core.encode_str_list_json(avail_strs))
+    out.push_str(",\"packageManagers\":")
+    out.push_str(kite_space.core.encode_str_list_json(pms))
+    if cargo_target is .Some(ct) {
+        out.push_str(",\"sharedCargoTargetDir\":")
+        out.push_str(kite_space.core.json_quote(ct))
+    } else {
+        out.push_str(",\"sharedCargoTargetDir\":null")
+    }
+    out.push_str(",\"warmSlots\":")
+    out.push_u64(warm)
+    out.push_str(",\"activeTransactions\":")
+    out.push_u64(active)
+    out.push_str("}")
+    std.bytes.Bytes.into_str(move out) catch { Malformed => "{}" }
+}
+
+priv fn create_fresh_slot(
+    eng: SpaceEngine,
+    base_sha: str,
+    strategy: kite_space.core.Strategy,
+    scopes: [str],
+    state: kite_space.core.SlotState,
+) -> kite_space.core.SlotRecord needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { kite_space.core.SpaceError } {
+    let slots_dir = join_path(eng.state_dir, "slots")
+    std.sys.Fs.make_dir_all(slots_dir) catch { _ =>
+        fail kite_space.core.SpaceError { code: .IoError, message: "failed to create slots dir" }
+    }
+    let slot_id = gen_id("slot", "${base_sha}:${strategy.as_str()}", 12u64)
+    let slot_path = normalize_native_path(join_path(slots_dir, slot_id))
+
+    if !scopes.is_empty() {
+        let _ = run_git_checked(eng.repo_root, ["worktree", "add", "--detach", "--no-checkout", slot_path.clone(), base_sha.clone()])?
+        let _ = run_git_checked(slot_path, ["sparse-checkout", "init", "--cone"])?
+        let sc_args: Vec<str> = ["sparse-checkout", "set", "--cone"]
+        let si: u64 = 0u64
+        while si < scopes.len() {
+            sc_args.push(kite_space.core.normalize_scope_dir(scopes[si])?)
+            si += 1u64
+        }
+        let _ = run_git_checked(slot_path, sc_args)?
+        let _ = run_git_checked(slot_path, ["checkout", "--detach", base_sha.clone()])?
+    } else {
+        let _ = run_git_checked(eng.repo_root, ["worktree", "add", "--detach", slot_path.clone(), base_sha.clone()])?
+    }
+
+    let now = kite_space.store.now_unix_secs()
+    let rec = kite_space.core.SlotRecord {
+        slot_id: slot_id
+        path: slot_path
+        strategy: strategy
+        state: state
+        base_sha: .Some(base_sha.clone())
+        dep_fingerprint: .None
+        sparse_hash: if scopes.is_empty() { .None } else { .Some(short_hash_hex(std.text.join(scopes.to_vec(), ","), 12u64)) }
+        last_used_at: now
+    }
+    eng.store.upsert_slot(rec)?
+    rec
+}
+
+priv fn reset_slot_clean(slot_path: str, base_sha: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { kite_space.core.SpaceError } {
+    let _ = run_git_checked(slot_path, ["reset", "--hard", base_sha.clone()])?
+    let _ = run_git_checked(slot_path, ["clean", "-fd"])?
+    let _ = run_git_checked(slot_path, ["checkout", "--detach", base_sha.clone()])?
+}
+
+priv fn release_slot(
+    eng: SpaceEngine,
+    slot_id: str,
+    keep_slot: bool,
+    recycle_if_warm: bool,
+) -> (bool, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { kite_space.core.SpaceError } {
+    if keep_slot {
+        return (false, false)
+    }
+    let .Some(slot) = eng.store.get_slot(slot_id)? else {
+        return (false, false)
+    }
+    if recycle_if_warm && slot.strategy == .WarmPool && is_dir(slot.path) {
+        if slot.base_sha is .Some(bsha) {
+            let ok = run_git(slot.path, ["reset", "--hard", bsha.clone()]) catch { _ => GitOutput { success: false, exit_code: 1i32, stdout: "", stderr: "" } }
+            let ok2 = run_git(slot.path, ["clean", "-fd"]) catch { _ => GitOutput { success: false, exit_code: 1i32, stdout: "", stderr: "" } }
+            if ok.success && ok2.success {
+                eng.store.update_slot_state(slot_id, .Warm, .Some(bsha))?
+                return (true, false)
+            }
+        }
+    }
+    let _ = run_git(eng.repo_root, ["worktree", "remove", "--force", slot.path.clone()]) catch { _ => GitOutput { success: false, exit_code: 1i32, stdout: "", stderr: "" } }
+    if is_dir(slot.path) {
+        std.sys.Fs.remove_tree(slot.path) catch { _ => {} }
+    }
+    eng.store.remove_slot(slot_id)?
+    (false, true)
+}
+
+pub struct BeginResultData {
+    pub workspace_path: str
+    pub tx: kite_space.core.TransactionRecord
+    pub reused_warm_slot: bool
+    pub env_json: str
+}
+
+pub fn SpaceEngine.begin(
+    eng: SpaceEngine,
+    agent_id_raw: str,
+    intent_raw: str,
+    role_opt: Option<str>,
+    base_ref_opt: Option<str>,
+    target_ref_opt: Option<str>,
+    scopes: [str],
+    strategy_opt: Option<kite_space.core.Strategy>,
+) -> BeginResultData needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { kite_space.core.SpaceError } {
+    let agent_id = kite_space.core.validate_id("agent_id", agent_id_raw)?
+    let intent = intent_raw.trim()
+    if intent.is_empty() {
+        fail kite_space.core.SpaceError.invalid("intent must not be empty")
+    }
+    let base_ref = if base_ref_opt is .Some(br) { if br.trim().is_empty() { "HEAD" } else { br.trim() } } else { "HEAD" }
+    let .Some(base_sha) = resolve_ref_sha_fast(eng.repo_root, eng.git_common_dir, base_ref) else {
+        fail kite_space.core.SpaceError.invalid("unable to resolve base ref '${base_ref}' (repository may have no commits yet)")
+    }
+    let target_ref = if target_ref_opt is .Some(tr) {
+        if tr.trim().is_empty() { kite_space.core.DEFAULT_INTEGRATION_REF } else { kite_space.core.normalize_target_ref(tr)? }
+    } else {
+        kite_space.core.DEFAULT_INTEGRATION_REF
+    }
+
+    let cfg = load_repo_config(eng.repo_root)
+    let fs_name = detect_filesystem_name(eng.state_dir)
+    let (rec_strat, _) = compute_strategies(fs_name)
+    let strategy: kite_space.core.Strategy = if strategy_opt is .Some(s) {
+        s
+    } else if cfg is .Some(c) {
+        if c.workspace.default_strategy is .Some(cs) { cs } else { rec_strat }
+    } else {
+        rec_strat
+    }
+
+    let sparse_hash_opt: Option<str> = if scopes.is_empty() { .None } else { .Some(short_hash_hex(std.text.join(scopes.to_vec(), ","), 12u64)) }
+    let reused = false
+    let slot_opt: Option<kite_space.core.SlotRecord> = if strategy == .WarmPool {
+        eng.store.lease_warm_slot(strategy, .None, sparse_hash_opt)?
+    } else {
+        .None
+    }
+    let slot = if slot_opt is .Some(leased) {
+        if is_dir(leased.path) {
+            reset_slot_clean(leased.path, base_sha)?
+            eng.store.update_slot_state(leased.slot_id, .Leased, .Some(base_sha.clone()))?
+            reused = true
+            leased
+        } else {
+            eng.store.remove_slot(leased.slot_id)?
+            create_fresh_slot(eng, base_sha, strategy, scopes, .Leased)?
+        }
+    } else {
+        create_fresh_slot(eng, base_sha, strategy, scopes, .Leased)?
+    }
+
+    copy_confined_env_files(eng.repo_root, slot.path)
+
+    let slug = eng.store.generate_unique_slug(intent)?
+    let slot_index = eng.store.allocate_slot_index()?
+    let tx_id = gen_id("tx", "${agent_id}:${intent}", 12u64)
+    let now = kite_space.store.now_unix_secs()
+    let tx = kite_space.core.TransactionRecord {
+        schema_version: kite_space.core.SCHEMA_VERSION
+        tx_id: tx_id
+        slot_id: .Some(slot.slot_id.clone())
+        workspace_path: .Some(slot.path.clone())
+        slug: .Some(slug)
+        slot_index: .Some(slot_index)
+        parent_tx_id: .None
+        agent_id: agent_id
+        role: role_opt.clone()
+        intent: intent
+        base_sha: base_sha
+        target_ref: target_ref
+        strategy: slot.strategy
+        state: .Active
+        touched_files: []
+        public_deltas: []
+        evidence: []
+        landed_sha: .None
+        heartbeat_at: now
+        created_at: now
+        updated_at: now
+    }
+    eng.store.insert_transaction(tx) catch { e => {
+        let _ = release_slot(eng, slot.slot_id, false, true) catch { _ => (false, false) }
+        fail e
+    } }
+    let env_json = build_slot_env_json(eng.repo_root, eng.state_dir, tx.tx_id, slot_index, cfg)
+    BeginResultData {
+        workspace_path: slot.path
+        tx: tx
+        reused_warm_slot: reused
+        env_json: env_json
+    }
+}
+
+pub fn encode_begin_json(b: BeginResultData) -> str {
+    let wp = kite_space.core.json_quote(b.workspace_path)
+    let tx_j = encode_tx_json(b.tx)
+    let reused_s = if b.reused_warm_slot { "true" } else { "false" }
+    "{\"workspacePath\":${wp},\"tx\":${tx_j},\"reusedWarmSlot\":${reused_s},\"hydratedDeps\":false,\"env\":${b.env_json}}"
+}
+
+pub fn collect_slot_touched_files(slot_path: str, _base_sha: str) -> Vec<str> needs { std.sys.Process, std.sys.Env } {
+    let out: Vec<str> = []
+    let res = run_git(slot_path, ["--no-optional-locks", "status", "--porcelain=v1", "-uall"]) catch { _ => return out }
+    if !res.success {
+        return out
+    }
+    let at: u64 = 0u64
+    while at < res.stdout.len() {
+        let start = at
+        let end = std.bytes.next_line(res.stdout, mut at)
+        let lv: view str = res.stdout[start..end]
+        let line = lv.to_owned()
+        if line.len() >= 4u64 {
+            let pv: view str = line[3u64..line.len()]
+            let raw_p = pv.trim()
+            let clean = if raw_p.contains(" -> ") {
+                let parts = raw_p.split(" -> ")
+                parts[parts.len() - 1u64].trim()
+            } else {
+                raw_p
+            }
+            let norm = clean.replace("\\", "/")
+            if !norm.is_empty() && !norm.starts_with(".kite-space") {
+                out.push(norm)
+            }
+        }
+    }
+    out
+}
+
+pub fn SpaceEngine.claim_json(
+    eng: SpaceEngine,
+    tx_id_raw: str,
+    kind: kite_space.core.ClaimKind,
+    target_raw: str,
+    mode: kite_space.core.ClaimMode,
+    note_opt: Option<str>,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { kite_space.core.SpaceError } {
+    let tx_id = kite_space.core.validate_id("tx_id", tx_id_raw)?
+    let _ = eng.store.get_transaction(tx_id)?
+    let target = if kind == .Path {
+        kite_space.core.normalize_rel_path(target_raw)?
+    } else {
+        target_raw.trim()
+    }
+    let now = kite_space.store.now_unix_secs()
+    let cid = gen_id("clm", "${tx_id}:${target}", 10u64)
+    let rec = kite_space.core.ClaimRecord {
+        claim_id: cid.clone()
+        tx_id: tx_id.clone()
+        kind: kind
+        target: target.clone()
+        mode: mode
+        note: note_opt.clone()
+        created_at: now
+        expires_at: .None
+    }
+    eng.store.add_claim(rec)?
+    let note_j = if note_opt is .Some(n) { ",\"note\":${kite_space.core.json_quote(n)}" } else { "" }
+    "{\"claimId\":${kite_space.core.json_quote(cid)},\"txId\":${kite_space.core.json_quote(tx_id)},\"kind\":${kite_space.core.json_quote(kind.as_str())},\"target\":${kite_space.core.json_quote(target)},\"mode\":${kite_space.core.json_quote(mode.as_str())}${note_j},\"createdAt\":${now}}"
+}
+
+pub fn SpaceEngine.unclaim_json(eng: SpaceEngine, tx_id_raw: str, claim_id_raw: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { kite_space.core.SpaceError } {
+    let tx_id = kite_space.core.validate_id("tx_id", tx_id_raw)?
+    let cid = kite_space.core.validate_id("claim_id", claim_id_raw)?
+    let removed = eng.store.remove_claim(tx_id, cid)?
+    let rem_s = if removed { "true" } else { "false" }
+    "{\"txId\":${kite_space.core.json_quote(tx_id)},\"claimId\":${kite_space.core.json_quote(cid)},\"removed\":${rem_s}}"
+}
+
+pub fn SpaceEngine.sync_json(eng: SpaceEngine, tx_id_raw: str, extra_deltas: [str]) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { kite_space.core.SpaceError } {
+    let tx_id = kite_space.core.validate_id("tx_id", tx_id_raw)?
+    let tx = eng.store.get_transaction(tx_id)?
+    let .Some(slot_path) = tx.workspace_path else {
+        fail kite_space.core.SpaceError.not_found("transaction '${tx_id}' has no workspace slot")
+    }
+    let touched = collect_slot_touched_files(slot_path, tx.base_sha)
+    let deltas: Vec<str> = []
+    let di: u64 = 0u64
+    while di < tx.public_deltas.len() {
+        deltas.push(tx.public_deltas[di].clone())
+        di += 1u64
+    }
+    // Wire pure semantic byte-scanner over touched files (5 languages).
+    let ti: u64 = 0u64
+    while ti < touched.len() && ti < 32u64 {
+        let rel = touched[ti]
+        if kite_space.core.LanguageKind.from_path(rel) is .Some(_) {
+            let full_p = join_path(slot_path, rel)
+            let after_src = if read_text_opt(full_p) is .Some(s) { s } else { "" }
+            let before_opt = git_trimmed(eng.repo_root, ["show", "${tx.base_sha}:${rel}"])
+            let before_src = if before_opt is .Some(bs) { bs } else { "" }
+            let sem_deltas = kite_space.core.diff_exports(rel, before_src, after_src)
+            let si: u64 = 0u64
+            while si < sem_deltas.len() {
+                let compact = sem_deltas[si].format_compact()
+                if !deltas.contains(compact) {
+                    deltas.push(compact)
+                }
+                si += 1u64
+            }
+        }
+        ti += 1u64
+    }
+    let xi: u64 = 0u64
+    while xi < extra_deltas.len() {
+        let d = extra_deltas[xi].trim()
+        if !d.is_empty() && !deltas.contains(d) {
+            deltas.push(d)
+        }
+        xi += 1u64
+    }
+    let hb = eng.store.update_sync(tx_id, touched, deltas)?
+    "{\"txId\":${kite_space.core.json_quote(tx_id)},\"touchedFiles\":${kite_space.core.encode_str_list_json(touched)},\"publicDeltas\":${kite_space.core.encode_str_list_json(deltas)},\"heartbeatAt\":${hb}}"
+}
+
+pub fn SpaceEngine.radar_json(
+    eng: SpaceEngine,
+    exclude_tx: Option<str>,
+    since_seq: Option<i64>,
+    max_tokens: Option<u64>,
+) -> (str, str) needs { std.sys.Fs, std.sys.Clock } fails { kite_space.core.SpaceError } {
+    let latest_seq = eng.store.latest_event_seq()?
+    let live_txs = eng.store.list_live_transactions()?
+    let live_claims = eng.store.list_live_claims()?
+    let changed_ids: Vec<str> = []
+    let changed_opt: Option<[str]> = if since_seq is .Some(sseq) {
+        changed_ids = eng.store.tx_ids_changed_since(sseq)?
+        .Some(changed_ids)
+    } else {
+        .None
+    }
+    let inputs: Vec<kite_space.core.RadarTxInput> = []
+    let i: u64 = 0u64
+    while i < live_txs.len() {
+        let t = live_txs[i]
+        inputs.push(kite_space.core.RadarTxInput {
+            tx_id: t.tx_id.clone()
+            agent_id: t.agent_id.clone()
+            role: t.role.clone()
+            intent: t.intent.clone()
+            state: t.state
+            touched_files: t.touched_files.clone()
+            public_deltas: t.public_deltas.clone()
+        })
+        i += 1u64
+    }
+    let snap = kite_space.core.format_radar(latest_seq, inputs, live_claims, exclude_tx, changed_opt, max_tokens)
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"latestSeq\":")
+    out.push_i64(snap.latest_seq)
+    out.push_str(",\"estimatedTokens\":")
+    out.push_u64(snap.estimated_tokens)
+    out.push_str(",\"truncated\":")
+    out.push_str(if snap.truncated { "true" } else { "false" })
+    out.push_str(",\"compactText\":")
+    out.push_str(kite_space.core.json_quote(snap.compact_text))
+    out.push_str(",\"peers\":[")
+    let pi: u64 = 0u64
+    while pi < snap.peers.len() {
+        if pi > 0u64 { out.push_str(",") }
+        let p = snap.peers[pi]
+        out.push_str("{\"txId\":")
+        out.push_str(kite_space.core.json_quote(p.tx_id))
+        out.push_str(",\"agentId\":")
+        out.push_str(kite_space.core.json_quote(p.agent_id))
+        if p.role is .Some(r) {
+            out.push_str(",\"role\":")
+            out.push_str(kite_space.core.json_quote(r))
+        }
+        out.push_str(",\"intent\":")
+        out.push_str(kite_space.core.json_quote(p.intent))
+        out.push_str(",\"state\":")
+        out.push_str(kite_space.core.json_quote(p.state.as_str()))
+        out.push_str(",\"claims\":")
+        out.push_str(kite_space.core.encode_str_list_json(p.claims))
+        out.push_str(",\"touchedCount\":")
+        out.push_u64(p.touched_count)
+        out.push_str(",\"topPaths\":")
+        out.push_str(kite_space.core.encode_str_list_json(p.top_paths))
+        out.push_str(",\"publicDeltas\":")
+        out.push_str(kite_space.core.encode_str_list_json(p.public_deltas))
+        out.push_str(",\"overlapWarning\":")
+        out.push_str(if p.overlap_warning { "true" } else { "false" })
+        out.push_str("}")
+        pi += 1u64
+    }
+    out.push_str("]}")
+    let json_s = std.bytes.Bytes.into_str(move out) catch { Malformed => "{}" }
+    (json_s, snap.compact_text)
+}
+
+pub fn SpaceEngine.inspect_json(
+    eng: SpaceEngine,
+    tx_id_raw: str,
+    file_opt: Option<str>,
+    diff_mode: bool,
+    max_bytes_opt: Option<u64>,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { kite_space.core.SpaceError } {
+    let tx_id = kite_space.core.validate_id("tx_id", tx_id_raw)?
+    let tx = eng.store.get_transaction(tx_id)?
+    let max_bytes = if max_bytes_opt is .Some(m) { m } else { kite_space.core.DEFAULT_INSPECT_MAX_BYTES }
+
+    if file_opt is .Some(raw_file) {
+        let rel = kite_space.core.normalize_rel_path(raw_file)?
+        let .Some(slot_path) = tx.workspace_path else {
+            fail kite_space.core.SpaceError.not_found("transaction '${tx_id}' has no workspace slot")
+        }
+        let target_path = join_path(slot_path, rel)
+        if is_symlink(target_path) {
+            fail kite_space.core.SpaceError.path_rejected("symlink access rejected: '${rel}'")
+        }
+        if !is_file(target_path) {
+            fail kite_space.core.SpaceError.not_found("file not found in slot: '${rel}'")
+        }
+        let content = std.sys.Fs.read_text(target_path) catch { _ =>
+            fail kite_space.core.SpaceError { code: .IoError, message: "failed to read '${rel}'" }
+        }
+        let truncated = content.len() > max_bytes
+        let body = if truncated {
+            let cut = content.floor_char_boundary(max_bytes)
+            let v: view str = content[0u64..cut]
+            v.to_owned()
+        } else {
+            content
+        }
+        return "{\"txId\":${kite_space.core.json_quote(tx_id)},\"mode\":\"file\",\"path\":${kite_space.core.json_quote(rel)},\"truncated\":${if truncated { "true" } else { "false" }},\"content\":${kite_space.core.json_quote(body)}}"
+    }
+
+    if diff_mode {
+        let .Some(slot_path) = tx.workspace_path else {
+            fail kite_space.core.SpaceError.not_found("transaction '${tx_id}' has no workspace slot")
+        }
+        let d_out = run_git(slot_path, ["--no-optional-locks", "diff", tx.base_sha])?
+        let content = d_out.stdout
+        let truncated = content.len() > max_bytes
+        let body = if truncated {
+            let cut = content.floor_char_boundary(max_bytes)
+            let v: view str = content[0u64..cut]
+            v.to_owned()
+        } else {
+            content
+        }
+        return "{\"txId\":${kite_space.core.json_quote(tx_id)},\"mode\":\"diff\",\"truncated\":${if truncated { "true" } else { "false" }},\"content\":${kite_space.core.json_quote(body)}}"
+    }
+
+    let summary = "tx=${tx.tx_id} agent=${tx.agent_id} state=${tx.state.as_str()} intent=\"${tx.intent}\" touched=${tx.touched_files.len()} deltas=${tx.public_deltas.len()}"
+    "{\"txId\":${kite_space.core.json_quote(tx_id)},\"mode\":\"summary\",\"truncated\":false,\"content\":${kite_space.core.json_quote(summary)},\"tx\":${encode_tx_json(tx)}}"
+}
+
+pub fn SpaceEngine.check_overlap_json(
+    eng: SpaceEngine,
+    tx_id_raw: str,
+    candidate_paths: [str],
+    pre_land: bool,
+) -> (str, kite_space.core.OverlapSeverity) needs { std.sys.Fs, std.sys.Clock } fails { kite_space.core.SpaceError } {
+    let tx_id = kite_space.core.validate_id("tx_id", tx_id_raw)?
+    let tx = eng.store.get_transaction(tx_id)?
+    let live_txs = eng.store.list_live_transactions()?
+    let all_claims = eng.store.list_live_claims()?
+    let my_claims = eng.store.list_claims_for_tx(tx_id)?
+
+    let ov_inputs: Vec<kite_space.core.OverlapTxInput> = []
+    let i: u64 = 0u64
+    while i < live_txs.len() {
+        let t = live_txs[i]
+        ov_inputs.push(kite_space.core.OverlapTxInput {
+            tx_id: t.tx_id.clone()
+            agent_id: t.agent_id.clone()
+            touched_files: t.touched_files.clone()
+            public_deltas: t.public_deltas.clone()
+        })
+        i += 1u64
+    }
+    let report = kite_space.core.detect_overlaps(tx_id, tx.touched_files, candidate_paths, my_claims, ov_inputs, all_claims, [], pre_land)
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"txId\":")
+    out.push_str(kite_space.core.json_quote(report.tx_id))
+    out.push_str(",\"severity\":")
+    out.push_str(kite_space.core.json_quote(report.severity.as_str()))
+    out.push_str(",\"pathOverlaps\":[")
+    let pi: u64 = 0u64
+    while pi < report.path_overlaps.len() {
+        if pi > 0u64 { out.push_str(",") }
+        let po = report.path_overlaps[pi]
+        out.push_str("{\"path\":${kite_space.core.json_quote(po.path)},\"peerTxId\":${kite_space.core.json_quote(po.peer_tx_id)},\"peerAgentId\":${kite_space.core.json_quote(po.peer_agent_id)},\"source\":${kite_space.core.json_quote(po.source)}}")
+        pi += 1u64
+    }
+    out.push_str("],\"contractOverlaps\":[")
+    let ci: u64 = 0u64
+    while ci < report.contract_overlaps.len() {
+        if ci > 0u64 { out.push_str(",") }
+        let co = report.contract_overlaps[ci]
+        out.push_str("{\"target\":${kite_space.core.json_quote(co.target)},\"peerTxId\":${kite_space.core.json_quote(co.peer_tx_id)},\"peerAgentId\":${kite_space.core.json_quote(co.peer_agent_id)},\"reason\":${kite_space.core.json_quote(co.reason)}}")
+        ci += 1u64
+    }
+    out.push_str("],\"baseDrift\":")
+    out.push_str(kite_space.core.encode_str_list_json(report.base_drift))
+    out.push_str(",\"symbolConflicts\":")
+    out.push_str(kite_space.core.encode_str_list_json(report.symbol_conflicts))
+    out.push_str("}")
+    let js = std.bytes.Bytes.into_str(move out) catch { Malformed => "{}" }
+    (js, report.severity)
+}
+
+pub fn SpaceEngine.verify_json(
+    eng: SpaceEngine,
+    tx_id_raw: str,
+    check_raw: str,
+    exit_code: i32,
+    cmd_opt: Option<str>,
+    digest_opt: Option<str>,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { kite_space.core.SpaceError } {
+    let tx_id = kite_space.core.validate_id("tx_id", tx_id_raw)?
+    let check = check_raw.trim()
+    if check.is_empty() {
+        fail kite_space.core.SpaceError.invalid("verification check name must not be empty")
+    }
+    let ev = kite_space.core.VerificationEvidence {
+        check: check
+        command: cmd_opt.clone()
+        exit_code: exit_code
+        digest: digest_opt.clone()
+        tree_hash: .None
+        verified_at: kite_space.store.now_unix_secs()
+    }
+    let updated = eng.store.append_evidence(tx_id, ev)?
+    encode_tx_json(updated)
+}
+
+priv fn capture_slot_tree(
+    eng: SpaceEngine,
+    slot_path: str,
+    tx_id: str,
+    base_sha: str,
+) -> (str, Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { kite_space.core.SpaceError } {
+    let tmp_dir = join_path(eng.state_dir, "tmp")
+    std.sys.Fs.make_dir_all(tmp_dir) catch { _ =>
+        fail kite_space.core.SpaceError { code: .IoError, message: "failed to create tmp dir" }
+    }
+    let tmp_index = normalize_native_path(join_path(tmp_dir, "idx-${tx_id}-${std.time.wall_ns()}.index"))
+    let .Some(slot_git_dir) = resolve_slot_git_dir_fast(slot_path) else {
+        fail kite_space.core.SpaceError { code: .GitError, message: "invalid slot git dir: ${slot_path}" }
+    }
+    let slot_index = join_path(slot_git_dir, "index")
+    if is_file(slot_index) {
+        let _ = std.sys.Fs.copy_file(slot_index, tmp_index) catch { _ => 0u64 }
+    }
+    let idx_env: [(str, str)] = [("GIT_INDEX_FILE", tmp_index.clone())]
+    let _ = run_git_checked_with_env(slot_path, ["add", "-A"], idx_env) catch { e => {
+        std.sys.Fs.remove(tmp_index) catch { _ => {} }
+        fail e
+    } }
+    let tx_tree_raw = run_git_checked_with_env(slot_path, ["write-tree"], idx_env) catch { e => {
+        std.sys.Fs.remove(tmp_index) catch { _ => {} }
+        fail e
+    } }
+    let tx_tree = tx_tree_raw.trim()
+    let diff_out = run_git_checked(eng.repo_root, ["diff", "--name-only", "${base_sha}^{tree}", tx_tree.clone()]) catch { e => {
+        std.sys.Fs.remove(tmp_index) catch { _ => {} }
+        fail e
+    } }
+    std.sys.Fs.remove(tmp_index) catch { _ => {} }
+    let files: Vec<str> = []
+    let at: u64 = 0u64
+    while at < diff_out.len() {
+        let start = at
+        let end = std.bytes.next_line(diff_out, mut at)
+        let fv: view str = diff_out[start..end]
+        let f = fv.trim()
+        if !f.is_empty() {
+            files.push(f)
+        }
+    }
+    (tx_tree, files)
+}
+
+priv fn parse_merge_tree_conflicts(stdout: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0u64
+    let first = true
+    while at < stdout.len() {
+        let start = at
+        let end = std.bytes.next_line(stdout, mut at)
+        let lv: view str = stdout[start..end]
+        let line = lv.trim()
+        if first {
+            first = false
+        } else if !line.is_empty() {
+            if line.starts_with("CONFLICT") {
+                out.push(line)
+            } else if !line.contains("Auto-merging") && !out.contains(line) {
+                out.push(line)
+            }
+        }
+    }
+    out
+}
+
+pub fn SpaceEngine.land_json(
+    eng: SpaceEngine,
+    tx_id_raw: str,
+    target_ref_opt: Option<str>,
+    message_opt: Option<str>,
+    require_evidence: bool,
+    dry_run: bool,
+    keep_slot: bool,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { kite_space.core.SpaceError } {
+    let tx_id = kite_space.core.validate_id("tx_id", tx_id_raw)?
+    let tx = eng.store.get_transaction(tx_id)?
+    if !tx.state.is_live() {
+        fail kite_space.core.SpaceError.invalid("transaction '${tx_id}' cannot be landed (state=${tx.state.as_str()})")
+    }
+    if require_evidence {
+        let has_pass = !tx.evidence.is_empty()
+        let ei: u64 = 0u64
+        while ei < tx.evidence.len() {
+            if tx.evidence[ei].exit_code != 0i32 { has_pass = false }
+            ei += 1u64
+        }
+        if !has_pass {
+            fail kite_space.core.SpaceError { code: .MissingEvidence, message: "transaction '${tx_id}' requires passing verification evidence before landing" }
+        }
+    }
+    let .Some(slot_path) = tx.workspace_path else {
+        fail kite_space.core.SpaceError.not_found("transaction '${tx_id}' has no active workspace slot")
+    }
+    let target_ref = if target_ref_opt is .Some(tr) {
+        if tr.trim().is_empty() { tx.target_ref } else { kite_space.core.normalize_target_ref(tr)? }
+    } else {
+        tx.target_ref
+    }
+
+    let (tx_tree, files_changed) = capture_slot_tree(eng, slot_path, tx_id, tx.base_sha)?
+    if files_changed.is_empty() {
+        if !dry_run {
+            eng.store.set_tx_state(tx_id, .Landed, .Some(tx.base_sha.clone()), !keep_slot)?
+            if tx.slot_id is .Some(sid) {
+                let _ = release_slot(eng, sid, keep_slot, true)?
+            }
+        }
+        return "{\"txId\":${kite_space.core.json_quote(tx_id)},\"landed\":${if dry_run { "false" } else { "true" }},\"dryRun\":${if dry_run { "true" } else { "false" }},\"mode\":\"ref-commit\",\"targetRef\":${kite_space.core.json_quote(target_ref)},\"landedSha\":${kite_space.core.json_quote(tx.base_sha)},\"filesChanged\":[],\"conflicts\":[],\"summary\":\"No file changes to land.\"}"
+    }
+
+    let tx_commit_raw = run_git_checked(eng.repo_root, ["commit-tree", tx_tree.clone(), "-p", tx.base_sha.clone(), "-m", "kite-space snapshot ${tx_id}"])?
+    let tx_commit = tx_commit_raw.trim()
+
+    let existing_target = resolve_ref_sha_fast(eng.repo_root, eng.git_common_dir, target_ref)
+    let (merged_tree, parent_sha, expected_old) = if existing_target is .Some(t_sha) {
+        if t_sha == tx.base_sha {
+            (tx_tree.clone(), t_sha.clone(), t_sha)
+        } else {
+            let mt_out = run_git(eng.repo_root, ["merge-tree", "--write-tree", "--name-only", "--merge-base=${tx.base_sha}", t_sha.clone(), tx_commit])?
+            if !mt_out.success {
+                let conflicts = parse_merge_tree_conflicts(mt_out.stdout)
+                let joined = std.text.join(conflicts, ", ")
+                fail kite_space.core.SpaceError {
+                    code: .Conflict
+                    message: "merge conflict landing '${tx_id}' onto '${target_ref}' on [${joined}]; workspace preserved at ${slot_path}"
+                }
+            }
+            let at0: u64 = 0u64
+            let end0 = std.bytes.next_line(mt_out.stdout, mut at0)
+            let tv: view str = mt_out.stdout[0u64..end0]
+            let mt_tree = tv.trim()
+            if mt_tree.is_empty() {
+                fail kite_space.core.SpaceError { code: .GitError, message: "git merge-tree returned empty tree OID" }
+            }
+            (mt_tree, t_sha.clone(), t_sha)
+        }
+    } else {
+        (tx_tree.clone(), tx.base_sha.clone(), ZERO_OID)
+    }
+
+    if dry_run {
+        return "{\"txId\":${kite_space.core.json_quote(tx_id)},\"landed\":false,\"dryRun\":true,\"mode\":\"ref-commit\",\"targetRef\":${kite_space.core.json_quote(target_ref)},\"filesChanged\":${kite_space.core.encode_str_list_json(files_changed)},\"conflicts\":[],\"summary\":\"Dry-run clean merge.\"}"
+    }
+
+    let subject = if message_opt is .Some(m) {
+        if m.trim().is_empty() { "kite-space(${tx.agent_id}): ${tx.intent}" } else { m.trim() }
+    } else {
+        "kite-space(${tx.agent_id}): ${tx.intent}"
+    }
+    let commit_msg = "${subject}\n\nKite-Space-Tx: ${tx_id}"
+    let landed_raw = run_git_checked(eng.repo_root, ["commit-tree", merged_tree, "-p", parent_sha, "-m", commit_msg])?
+    let landed_sha = landed_raw.trim()
+
+    let cas_out = run_git(eng.repo_root, ["update-ref", target_ref.clone(), landed_sha.clone(), expected_old])?
+    if !cas_out.success {
+        fail kite_space.core.SpaceError {
+            code: .Conflict
+            message: "CAS ref update failed for '${target_ref}' (concurrent writer changed ref): ${cas_out.stderr.trim()}"
+        }
+    }
+
+    let manifest_json = "{\"txId\":${kite_space.core.json_quote(tx_id)},\"targetRef\":${kite_space.core.json_quote(target_ref)},\"landedSha\":${kite_space.core.json_quote(landed_sha)},\"filesChanged\":${kite_space.core.encode_str_list_json(files_changed)}}"
+    let tmp_dir = join_path(eng.state_dir, "tmp")
+    let manifest_blob = git_hash_object_blob(eng.repo_root, manifest_json, tmp_dir)?
+    let manifest_ref = "refs/kite-space/tx/${tx_id}/manifest"
+    let _ = run_git(eng.repo_root, ["update-ref", manifest_ref.clone(), manifest_blob]) catch { _ => GitOutput { success: false, exit_code: 1i32, stdout: "", stderr: "" } }
+    let _ = run_git(eng.repo_root, ["update-ref", "refs/kite-space/tx/${tx_id}/head", landed_sha.clone()]) catch { _ => GitOutput { success: false, exit_code: 1i32, stdout: "", stderr: "" } }
+
+    eng.store.set_tx_state(tx_id, .Landed, .Some(landed_sha.clone()), !keep_slot)?
+    let (recycled, removed) = if tx.slot_id is .Some(sid) {
+        release_slot(eng, sid, keep_slot, true)?
+    } else {
+        (false, false)
+    }
+    "{\"txId\":${kite_space.core.json_quote(tx_id)},\"landed\":true,\"dryRun\":false,\"mode\":\"ref-commit\",\"targetRef\":${kite_space.core.json_quote(target_ref)},\"landedSha\":${kite_space.core.json_quote(landed_sha)},\"manifestRef\":${kite_space.core.json_quote(manifest_ref)},\"filesChanged\":${kite_space.core.encode_str_list_json(files_changed)},\"conflicts\":[],\"slotRecycled\":${if recycled { "true" } else { "false" }},\"slotRemoved\":${if removed { "true" } else { "false" }},\"summary\":\"Landed ${files_changed.len()} file(s) onto ${target_ref}.\"}"
+}
+
+pub fn SpaceEngine.abort_json(eng: SpaceEngine, tx_id_raw: str, discard_dirty: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { kite_space.core.SpaceError } {
+    let tx_id = kite_space.core.validate_id("tx_id", tx_id_raw)?
+    let tx = eng.store.get_transaction(tx_id)?
+    if tx.state == .Landed {
+        fail kite_space.core.SpaceError.invalid("cannot abort already landed transaction '${tx_id}'")
+    }
+    if !discard_dirty {
+        if tx.workspace_path is .Some(wp) {
+            let touched = collect_slot_touched_files(wp, tx.base_sha)
+            if !touched.is_empty() {
+                fail kite_space.core.SpaceError {
+                    code: .DirtyTarget
+                    message: "transaction '${tx_id}' has ${touched.len()} uncommitted change(s); re-run with --discard-dirty"
+                }
+            }
+        }
+    }
+    eng.store.set_tx_state(tx_id, .Aborted, .None, true)?
+    let (recycled, removed) = if tx.slot_id is .Some(sid) {
+        release_slot(eng, sid, false, true)?
+    } else {
+        (false, false)
+    }
+    "{\"txId\":${kite_space.core.json_quote(tx_id)},\"state\":\"aborted\",\"slotRecycled\":${if recycled { "true" } else { "false" }},\"slotRemoved\":${if removed { "true" } else { "false" }}}"
+}
+
+pub fn SpaceEngine.park_json(eng: SpaceEngine, tx_id_raw: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { kite_space.core.SpaceError } {
+    let tx_id = kite_space.core.validate_id("tx_id", tx_id_raw)?
+    let tx = eng.store.get_transaction(tx_id)?
+    if !tx.state.is_live() {
+        fail kite_space.core.SpaceError.invalid("transaction '${tx_id}' cannot be parked (state=${tx.state.as_str()})")
+    }
+    let .Some(slot_path) = tx.workspace_path else {
+        fail kite_space.core.SpaceError.not_found("transaction '${tx_id}' has no active workspace slot")
+    }
+    let (tx_tree, files_changed) = capture_slot_tree(eng, slot_path, tx_id, tx.base_sha)?
+    let cp_ref = "refs/kite-space/tx/${tx_id}/checkpoint/1"
+    let cp_sha_raw = run_git_checked(eng.repo_root, ["commit-tree", tx_tree, "-p", tx.base_sha, "-m", "kite-space checkpoint ${tx_id}"])?
+    let cp_sha = cp_sha_raw.trim()
+    let _ = run_git_checked(eng.repo_root, ["update-ref", cp_ref.clone(), cp_sha.clone()])?
+    let _ = eng.store.update_sync(tx_id, files_changed, tx.public_deltas) catch { _ => 0i64 }
+    eng.store.set_tx_state(tx_id, .Parked, .None, true)?
+    let (recycled, _) = if tx.slot_id is .Some(sid) {
+        release_slot(eng, sid, false, true)?
+    } else {
+        (false, false)
+    }
+    "{\"txId\":${kite_space.core.json_quote(tx_id)},\"checkpointRef\":${kite_space.core.json_quote(cp_ref)},\"checkpointSha\":${kite_space.core.json_quote(cp_sha)},\"filesSaved\":${files_changed.len()},\"slotRecycled\":${if recycled { "true" } else { "false" }}}"
+}
+
+pub fn SpaceEngine.resume_json(eng: SpaceEngine, tx_id_raw: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { kite_space.core.SpaceError } {
+    let tx_id = kite_space.core.validate_id("tx_id", tx_id_raw)?
+    let tx = eng.store.get_transaction(tx_id)?
+    if tx.state != .Parked {
+        fail kite_space.core.SpaceError.invalid("transaction '${tx_id}' is not parked (state=${tx.state.as_str()})")
+    }
+    let cp_ref = "refs/kite-space/tx/${tx_id}/checkpoint/1"
+    let .Some(cp_tree) = git_trimmed(eng.repo_root, ["rev-parse", "${cp_ref}^{tree}"]) else {
+        fail kite_space.core.SpaceError.not_found("no checkpoint found for parked transaction '${tx_id}'")
+    }
+    let slot = create_fresh_slot(eng, tx.base_sha, tx.strategy, [], .Leased)?
+    let _ = run_git_checked(slot.path, ["read-tree", "--reset", "-u", cp_tree])?
+    let idx: i64 = if tx.slot_index is .Some(si) { si } else { eng.store.allocate_slot_index()? }
+    eng.store.attach_slot_to_tx(tx_id, slot.slot_id, idx, .Active)?
+    let updated = eng.store.get_transaction(tx_id)?
+    let cfg = load_repo_config(eng.repo_root)
+    let env_j = build_slot_env_json(eng.repo_root, eng.state_dir, tx_id, idx, cfg)
+    encode_begin_json(BeginResultData { workspace_path: slot.path, tx: updated, reused_warm_slot: false, env_json: env_j })
+}
+
+pub fn SpaceEngine.pool_status_json(eng: SpaceEngine) -> str needs { std.sys.Fs } fails { kite_space.core.SpaceError } {
+    let slots = eng.store.list_slots()?
+    let warm: u64 = 0u64
+    let leased: u64 = 0u64
+    let dirty: u64 = 0u64
+    let broken: u64 = 0u64
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"slots\":[")
+    let i: u64 = 0u64
+    while i < slots.len() {
+        if i > 0u64 { out.push_str(",") }
+        let s = slots[i]
+        match s.state {
+            .Warm => { warm += 1u64 }
+            .Leased => { leased += 1u64 }
+            .Dirty => { dirty += 1u64 }
+            .Broken => { broken += 1u64 }
+        }
+        out.push_str(encode_slot_json(s))
+        i += 1u64
+    }
+    let body = std.bytes.Bytes.into_str(move out) catch { Malformed => "{\"slots\":[" }
+    "${body}],\"warm\":${warm},\"leased\":${leased},\"dirty\":${dirty},\"broken\":${broken}}"
+}
+
+pub fn SpaceEngine.pool_warm_json(eng: SpaceEngine, count: u64) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { kite_space.core.SpaceError } {
+    let .Some(base_sha) = resolve_ref_sha_fast(eng.repo_root, eng.git_common_dir, "HEAD") else {
+        fail kite_space.core.SpaceError.invalid("unable to resolve HEAD for pool warm")
+    }
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("[")
+    let i: u64 = 0u64
+    while i < count {
+        if i > 0u64 { out.push_str(",") }
+        let slot = create_fresh_slot(eng, base_sha, .WarmPool, [], .Warm)?
+        out.push_str(encode_slot_json(slot))
+        i += 1u64
+    }
+    out.push_str("]")
+    std.bytes.Bytes.into_str(move out) catch { Malformed => "[]" }
+}
+
+pub fn SpaceEngine.pool_prune_json(eng: SpaceEngine, stale_secs: i64) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { kite_space.core.SpaceError } {
+    let now = kite_space.store.now_unix_secs()
+    let slots = eng.store.list_slots()?
+    let pruned: Vec<str> = []
+    let i: u64 = 0u64
+    while i < slots.len() {
+        let s = slots[i]
+        if (s.state == .Warm || s.state == .Broken) && (now - s.last_used_at >= stale_secs) {
+            let _ = release_slot(eng, s.slot_id, false, false) catch { _ => (false, false) }
+            pruned.push(s.slot_id.clone())
+        }
+        i += 1u64
+    }
+    "{\"pruned\":${kite_space.core.encode_str_list_json(pruned)},\"count\":${pruned.len()}}"
+}
+
+pub fn SpaceEngine.doctor_json(eng: SpaceEngine) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { kite_space.core.SpaceError } {
+    let git_ver = resolve_git_version(eng.repo_root)
+    let jmode = eng.store.journal_mode() catch { _ => "unknown" }
+    let (stale_n, parked_n) = eng.store.tx_state_counts()?
+    let cfg_present = is_file(join_path(eng.repo_root, ".kitespace.toml"))
+    let slots = eng.store.list_slots()?
+    let warm: u64 = 0u64
+    let leased: u64 = 0u64
+    let i: u64 = 0u64
+    while i < slots.len() {
+        if slots[i].state == .Warm { warm += 1u64 }
+        if slots[i].state == .Leased { leased += 1u64 }
+        i += 1u64
+    }
+    "{\"gitVersion\":${kite_space.core.json_quote(git_ver)},\"os\":${kite_space.core.json_quote(detect_os_name())},\"filesystem\":${kite_space.core.json_quote(detect_filesystem_name(eng.state_dir))},\"journalMode\":${kite_space.core.json_quote(jmode)},\"warmSlots\":${warm},\"leasedSlots\":${leased},\"staleTxCount\":${stale_n},\"parkedTxCount\":${parked_n},\"configPresent\":${if cfg_present { "true" } else { "false" }}}"
+}
+
+pub fn SpaceEngine.list_json(eng: SpaceEngine) -> str needs { std.sys.Fs } fails { kite_space.core.SpaceError } {
+    let txs = eng.store.list_actionable_transactions()?
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("[")
+    let i: u64 = 0u64
+    while i < txs.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str(encode_tx_json(txs[i]))
+        i += 1u64
+    }
+    out.push_str("]")
+    std.bytes.Bytes.into_str(move out) catch { Malformed => "[]" }
+}

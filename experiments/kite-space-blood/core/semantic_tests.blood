@@ -1,0 +1,73 @@
+namespace kite_space.core
+
+test "semantic extracts Rust exports and ignores comments, strings, and pub(crate)" {
+    let src = "// pub fn fake_comment()\n/* pub struct BlockComment {} */\nfn private_fn() {}\npub(crate) fn internal_fn() {}\npub fn open_store(path: &str) -> i32 {\n    let s = \"pub fn fake_in_str()\";\n    0\n}\npub struct SpaceStore { pub db_path: String }\npub trait Runner { fn run(&self); }\npub enum Mode { Fast, Safe }\n"
+    let syms = extract_exports("src/lib.rs", src)
+    assert syms.len() == 4u64
+    assert syms[0u64].name == "open_store"
+    assert syms[0u64].kind == .Function
+    assert syms[0u64].line == 5u64
+    assert syms[1u64].name == "SpaceStore"
+    assert syms[1u64].kind == .Struct
+    assert syms[2u64].name == "Runner"
+    assert syms[2u64].kind == .Trait
+    assert syms[3u64].name == "Mode"
+    assert syms[3u64].kind == .Enum
+}
+
+test "semantic extracts TypeScript and JavaScript exports" {
+    let ts_src = "// export function nope()\nexport function renderRadar(seq: number): string {\n  return \"export class Fake {}\"\n}\nexport class Client {\n}\nexport interface Config {\n  host: string\n}\nexport type TxId = string;\nexport const DEFAULT_PORT = 4173;\nfunction helper() {}\n"
+    let ts_syms = extract_exports("web/radar.ts", ts_src)
+    assert ts_syms.len() == 5u64
+    assert ts_syms[0u64].name == "renderRadar"
+    assert ts_syms[1u64].name == "Client"
+    assert ts_syms[2u64].name == "Config"
+    assert ts_syms[3u64].name == "TxId"
+    assert ts_syms[4u64].name == "DEFAULT_PORT"
+
+    let js_src = "export async function fetchData(url) { return url }\nexport const VERSION = '1.0'\n"
+    let js_syms = extract_exports("web/api.js", js_src)
+    assert js_syms.len() == 2u64
+    assert js_syms[0u64].name == "fetchData"
+    assert js_syms[1u64].name == "VERSION"
+}
+
+test "semantic extracts Python top-level exports skipping private and indented" {
+    let py_src = "# def commented():\ndef _private():\n    pass\ndef build_plan(repo: str) -> dict:\n    def inner():\n        pass\n    return {}\nclass Coordinator:\n    def method(self):\n        pass\n"
+    let syms = extract_exports("tools/plan.py", py_src)
+    assert syms.len() == 2u64
+    assert syms[0u64].name == "build_plan"
+    assert syms[0u64].kind == .Function
+    assert syms[1u64].name == "Coordinator"
+    assert syms[1u64].kind == .Class
+}
+
+test "semantic extracts Go exported funcs, methods, and types" {
+    let go_src = "package space\n// func Commented()\nfunc helper() {}\nfunc OpenStore(path string) error {\n    return nil\n}\nfunc (s *Store) Close() {}\ntype Store struct {}\ntype Reader interface {}\ntype TxID string\n"
+    let syms = extract_exports("pkg/store.go", go_src)
+    assert syms.len() == 5u64
+    assert syms[0u64].name == "OpenStore"
+    assert syms[1u64].name == "Close"
+    assert syms[2u64].name == "Store"
+    assert syms[2u64].kind == .Struct
+    assert syms[3u64].name == "Reader"
+    assert syms[3u64].kind == .Interface
+    assert syms[4u64].name == "TxID"
+    assert syms[4u64].kind == .TypeAlias
+}
+
+test "semantic diff_exports and comment/string-immune symbolConflicts" {
+    let before = "pub fn connect(host: &str) {}\npub fn legacy() {}\n"
+    let after = "pub fn connect(host: &str, port: u16) {}\npub fn added() {}\n"
+    let deltas = diff_exports("src/net.rs", before, after)
+    assert deltas.len() == 3u64
+
+    let peer_src = "// connect legacy\nlet msg = \"connect and legacy\";\n/* connect */\nfn main() {\n    connect(\"127.0.0.1\");\n}\n"
+    let files: Vec<(str, str)> = []
+    files.push(("src/main.rs", peer_src))
+
+    let conflicts = detect_symbol_conflicts(deltas, files)
+    assert conflicts.len() == 1u64
+    assert conflicts[0u64].contains("src/main.rs:5")
+    assert conflicts[0u64].contains("connect")
+}

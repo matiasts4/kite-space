@@ -1,0 +1,400 @@
+namespace kite_space.runtime
+
+// Native path normalization, fast-path Git ref/gitdir resolvers, and subprocess helpers.
+
+pub struct GitOutput {
+    pub success: bool
+    pub exit_code: i32
+    pub stdout: str
+    pub stderr: str
+}
+
+pub fn normalize_native_path(path: str) -> str {
+    let stripped = if path.starts_with("\\\\?\\") {
+        let v: view str = path[4u64..path.len()]
+        v.to_owned()
+    } else {
+        path.clone()
+    }
+    stripped.replace("/", "\\")
+}
+
+pub fn join_path(base: str, rel: str) -> str {
+    if base.is_empty() {
+        return rel.clone()
+    }
+    if base.ends_with("\\") || base.ends_with("/") {
+        "${base}${rel}"
+    } else {
+        "${base}\\${rel}"
+    }
+}
+
+pub fn parent_dir(path: str) -> Option<str> {
+    let p = normalize_native_path(path)
+    let len = p.len()
+    while len > 0u64 && p.byte(len - 1u64) == 92u8 {
+        len -= 1u64
+    }
+    let i = len
+    while i > 0u64 {
+        if p.byte(i - 1u64) == 92u8 {
+            let v: view str = p[0u64..(i - 1u64)]
+            return .Some(v.to_owned())
+        }
+        i -= 1u64
+    }
+    .None
+}
+
+pub fn file_name(path: str) -> str {
+    let p = normalize_native_path(path)
+    let len = p.len()
+    while len > 0u64 && p.byte(len - 1u64) == 92u8 {
+        len -= 1u64
+    }
+    let i = len
+    while i > 0u64 {
+        if p.byte(i - 1u64) == 92u8 {
+            let v: view str = p[i..len]
+            return v.to_owned()
+        }
+        i -= 1u64
+    }
+    let v: view str = p[0u64..len]
+    v.to_owned()
+}
+
+pub fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { _ => false }
+}
+
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { _ => return false }
+    st.kind == .Dir
+}
+
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { _ => return false }
+    st.kind == .File
+}
+
+pub fn is_symlink(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch { _ => return false }
+    st.kind == .Symlink
+}
+
+pub fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let s = std.sys.Fs.read_text(path) catch { _ => return .None }
+    .Some(s)
+}
+
+pub fn write_text_file(path: str, content: str) needs { std.sys.Fs } fails { kite_space.core.SpaceError } {
+    let b = std.bytes.Bytes.with_capacity(content.len())
+    b.push_str(content)
+    let vec: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < content.len() {
+        vec.push(content.byte(i))
+        i += 1u64
+    }
+    std.sys.Fs.write(path, vec) catch { _ =>
+        fail kite_space.core.SpaceError { code: .IoError, message: "failed to write file: ${path}" }
+    }
+}
+
+pub fn short_hash_hex(seed: str, chars: u64) -> str {
+    let hex = std.enc.hex_32(std.crypto.sha256(seed))
+    let take = if chars > hex.len() { hex.len() } else { chars }
+    let v: view str = hex[0u64..take]
+    v.to_owned()
+}
+
+pub fn gen_id(prefix: str, seed: str, chars: u64) -> str needs { std.sys.Clock } {
+    let ts = std.time.wall_ns()
+    let h = short_hash_hex("${prefix}:${seed}:${ts}", chars)
+    "${prefix}-${h}"
+}
+
+pub fn detect_os_name() -> str {
+    "windows"
+}
+
+// Fast-path OS/FS probe (pure fallback via env/root; Win32 FFI documented in GATE3_FFI.md).
+pub fn detect_filesystem_name(_path: str) -> str {
+    "NTFS"
+}
+
+pub fn supports_cow_reflink(fs_name: str) -> bool {
+    let lower = std.text.ascii_lower_str(fs_name.trim())
+    lower == "refs" || lower == "apfs" || lower == "btrfs" || lower == "xfs"
+}
+
+pub fn compute_strategies(fs_name: str) -> (kite_space.core.Strategy, Vec<kite_space.core.Strategy>) {
+    let avail: Vec<kite_space.core.Strategy> = []
+    if supports_cow_reflink(fs_name) {
+        avail.push(.CowReflink)
+    }
+    avail.push(.WarmPool)
+    avail.push(.PlainWorktree)
+    (avail[0u64], avail)
+}
+
+pub fn run_git_with_env(
+    dir: str,
+    args: [str],
+    extra_env: [(str, str)],
+) -> GitOutput needs { std.sys.Process, std.sys.Env } fails { kite_space.core.SpaceError } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, dir)
+    let i: u64 = 0u64
+    while i < args.len() {
+        std.sys.arg(mut cmd, args[i])
+        i += 1u64
+    }
+    // Build inherited env + GIT_TERMINAL_PROMPT=0 + extra_env
+    let env_list: Vec<str> = []
+    let inherited = std.sys.Env.vars()
+    let ei: u64 = 0u64
+    while ei < inherited.len() {
+        let (k, v) = inherited[ei]
+        if k != "GIT_TERMINAL_PROMPT" {
+            let skip = false
+            let xi: u64 = 0u64
+            while xi < extra_env.len() {
+                let (xk, _) = extra_env[xi]
+                if xk == k { skip = true }
+                xi += 1u64
+            }
+            if !skip {
+                env_list.push("${k}=${v}")
+            }
+        }
+        ei += 1u64
+    }
+    env_list.push("GIT_TERMINAL_PROMPT=0")
+    let xi2: u64 = 0u64
+    while xi2 < extra_env.len() {
+        let (xk, xv) = extra_env[xi2]
+        env_list.push("${xk}=${xv}")
+        xi2 += 1u64
+    }
+    cmd.env = .Some(env_list)
+
+    let out = std.sys.Process.run_status(cmd) catch { _ =>
+        fail kite_space.core.SpaceError { code: .GitError, message: "failed to execute git" }
+    }
+    let code: i32 = match out.status {
+        .Code { code } => code.to_i32()
+        _ => 1i32
+    }
+    GitOutput {
+        success: code == 0i32
+        exit_code: code
+        stdout: out.stdout
+        stderr: out.stderr
+    }
+}
+
+pub fn run_git(
+    dir: str,
+    args: [str],
+) -> GitOutput needs { std.sys.Process, std.sys.Env } fails { kite_space.core.SpaceError } {
+    run_git_with_env(dir, args, [])?
+}
+
+pub fn run_git_checked_with_env(
+    dir: str,
+    args: [str],
+    extra_env: [(str, str)],
+) -> str needs { std.sys.Process, std.sys.Env } fails { kite_space.core.SpaceError } {
+    let out = run_git_with_env(dir, args, extra_env) ?
+    if !out.success {
+        let stderr_t = out.stderr.trim()
+        let stdout_t = out.stdout.trim()
+        let detail = if !stderr_t.is_empty() { stderr_t } else { stdout_t }
+        let lower = std.text.ascii_lower_str(detail)
+        if lower.contains("not a git repository") {
+            fail kite_space.core.SpaceError {
+                code: .NotAGitRepo
+                message: "path is not inside a git repository: ${dir}"
+            }
+        }
+        let joined = std.text.join(args.to_vec(), " ")
+        fail kite_space.core.SpaceError {
+            code: .GitError
+            message: "git ${joined} failed: ${detail}"
+        }
+    }
+    out.stdout
+}
+
+pub fn run_git_checked(
+    dir: str,
+    args: [str],
+) -> str needs { std.sys.Process, std.sys.Env } fails { kite_space.core.SpaceError } {
+    run_git_checked_with_env(dir, args, [])?
+}
+
+pub fn git_trimmed(dir: str, args: [str]) -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    let out = run_git(dir, args) catch { _ => return .None }
+    if !out.success {
+        return .None
+    }
+    let val = out.stdout.trim()
+    if val.is_empty() { .None } else { .Some(val) }
+}
+
+pub fn resolve_git_version(dir: str) -> str needs { std.sys.Process, std.sys.Env } {
+    if git_trimmed(dir, ["--version"]) is .Some(v) { v } else { "unknown" }
+}
+
+pub fn program_exists(name: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    let cmd = std.sys.command("where")
+    std.sys.arg(mut cmd, name)
+    let out = std.sys.Process.run_status(cmd) catch { _ => return false }
+    match out.status {
+        .Code { code } => code == 0u8
+        _ => false
+    }
+}
+
+priv fn is_hex_sha(s: str) -> bool {
+    let n = s.len()
+    if n != 40u64 && n != 64u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+// Fast-path gitdir resolver reading <slot>/.git directly (0 git spawns).
+pub fn resolve_slot_git_dir_fast(slot_path: str) -> Option<str> needs { std.sys.Fs } {
+    let dot_git = join_path(slot_path, ".git")
+    if is_dir(dot_git) && is_file(join_path(dot_git, "HEAD")) {
+        return .Some(normalize_native_path(dot_git))
+    }
+    let .Some(content) = read_text_opt(dot_git) else {
+        return .None
+    }
+    let at: u64 = 0u64
+    let end = std.bytes.next_line(content, mut at)
+    let first_view: view str = content[0u64..end]
+    let first = first_view.trim()
+    if !first.starts_with("gitdir:") {
+        return .None
+    }
+    let rest_view: view str = first[7u64..first.len()]
+    let raw_dir = rest_view.trim()
+    if raw_dir.is_empty() {
+        return .None
+    }
+    let resolved = if raw_dir.starts_with("/") || raw_dir.starts_with("\\") || (raw_dir.len() >= 2u64 && raw_dir.byte(1u64) == 58u8) {
+        raw_dir
+    } else {
+        join_path(slot_path, raw_dir)
+    }
+    if is_dir(resolved) && is_file(join_path(resolved, "HEAD")) {
+        .Some(normalize_native_path(resolved))
+    } else {
+        .None
+    }
+}
+
+// Fast-path SHA resolver from .git/HEAD or loose refs under git_common_dir.
+pub fn resolve_ref_sha_fast(
+    repo_root: str,
+    git_common_dir: str,
+    git_ref: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if git_ref == "HEAD" {
+        if resolve_slot_git_dir_fast(repo_root) is .Some(git_dir) {
+            if read_text_opt(join_path(git_dir, "HEAD")) is .Some(head_raw) {
+                let head = head_raw.trim()
+                if is_hex_sha(head) {
+                    return .Some(head)
+                }
+                if head.starts_with("ref:") {
+                    let sym_view: view str = head[4u64..head.len()]
+                    let sym_rel = sym_view.trim()
+                    if !sym_rel.is_empty() && !sym_rel.contains("..") {
+                        if read_text_opt(join_path(git_common_dir, sym_rel)) is .Some(sha_raw) {
+                            let sha = sha_raw.trim()
+                            if is_hex_sha(sha) {
+                                return .Some(sha)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if git_ref.starts_with("refs/") && !git_ref.contains("..") {
+        if read_text_opt(join_path(git_common_dir, git_ref)) is .Some(sha_raw) {
+            let sha = sha_raw.trim()
+            if is_hex_sha(sha) {
+                return .Some(sha)
+            }
+        }
+    }
+    git_trimmed(repo_root, ["rev-parse", "--verify", git_ref.clone()])
+}
+
+// Returns (git_common_dir, repo_root). Fails with NotAGitRepo (exit 4) when not a git repo.
+pub fn resolve_repo_paths(dir: str) -> (str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { kite_space.core.SpaceError } {
+    if !path_exists(dir) {
+        fail kite_space.core.SpaceError {
+            code: .NotAGitRepo
+            message: "path does not exist or is not a git repository: ${dir}"
+        }
+    }
+    let norm_dir = normalize_native_path(dir)
+    let dot_git = join_path(norm_dir, ".git")
+    if is_dir(dot_git) && is_file(join_path(dot_git, "HEAD")) {
+        let root = std.sys.Fs.resolve(norm_dir) catch { _ => norm_dir.clone() }
+        let root_n = normalize_native_path(root)
+        return (join_path(root_n, ".git"), root_n)
+    }
+    let raw_common = if git_trimmed(norm_dir, ["rev-parse", "--path-format=absolute", "--git-common-dir"]) is .Some(c1) {
+        c1
+    } else if git_trimmed(norm_dir, ["rev-parse", "--git-common-dir"]) is .Some(c2) {
+        c2
+    } else {
+        fail kite_space.core.SpaceError {
+            code: .NotAGitRepo
+            message: "not a git repository: ${dir}"
+        }
+    }
+    let common_n = normalize_native_path(raw_common)
+    if file_name(common_n) == ".git" {
+        if parent_dir(common_n) is .Some(p) {
+            return (common_n, normalize_native_path(p))
+        }
+    }
+    if git_trimmed(norm_dir, ["rev-parse", "--show-toplevel"]) is .Some(top) {
+        return (common_n, normalize_native_path(top))
+    }
+    fail kite_space.core.SpaceError {
+        code: .NotAGitRepo
+        message: "unable to resolve git toplevel for ${dir}"
+    }
+}
+
+pub fn git_hash_object_blob(dir: str, content: str, tmp_dir: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { kite_space.core.SpaceError } {
+    std.sys.Fs.make_dir_all(tmp_dir) catch { _ =>
+        fail kite_space.core.SpaceError { code: .IoError, message: "failed to create tmp dir: ${tmp_dir}" }
+    }
+    let tmp_path = join_path(tmp_dir, "obj-${short_hash_hex(content, 12u64)}.json")
+    write_text_file(tmp_path, content)?
+    let out = run_git_checked(dir, ["hash-object", "-w", tmp_path.clone()]) catch { e => {
+        std.sys.Fs.remove(tmp_path) catch { _ => {} }
+        fail e
+    } }
+    std.sys.Fs.remove(tmp_path) catch { _ => {} }
+    out.trim()
+}
