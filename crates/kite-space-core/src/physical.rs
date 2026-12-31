@@ -46,6 +46,7 @@ pub fn normalize_scope_dirs(scope: &[String]) -> Result<Vec<String>> {
 }
 
 /// Acquires an isolated physical workspace slot using the highest-priority feasible strategy.
+#[allow(clippy::too_many_arguments)]
 pub fn acquire_slot(
     repo_root: &Path,
     state_dir: &Path,
@@ -613,11 +614,13 @@ fn hydrate_dependencies(
     } else if policy == DepsPolicy::Readonly {
         let src_nm = normalize_native_path(&repo_root.join("node_modules"));
         let dst_nm = normalize_native_path(&slot_path.join("node_modules"));
-        if src_nm.is_dir() && !dst_nm.exists() && std::fs::symlink_metadata(&dst_nm).is_err() {
-            if create_ro_junction(&src_nm, &dst_nm).is_ok() {
-                let _ = std::fs::write(slot_path.join(".kite-space-ro-deps"), dep_fp);
-                hydrated.push("node_modules:ro-junction".to_string());
-            }
+        if src_nm.is_dir()
+            && !dst_nm.exists()
+            && std::fs::symlink_metadata(&dst_nm).is_err()
+            && create_ro_junction(&src_nm, &dst_nm).is_ok()
+        {
+            let _ = std::fs::write(slot_path.join(".kite-space-ro-deps"), dep_fp);
+            hydrated.push("node_modules:ro-junction".to_string());
         }
     }
 
@@ -679,10 +682,8 @@ pub fn cow_clone_dir(src: &Path, dst: &Path) -> Result<()> {
         let dst_child = dst.join(entry.file_name());
         if file_type.is_dir() {
             cow_clone_dir(&src_child, &dst_child)?;
-        } else if file_type.is_file() {
-            if cow_clone_file(&src_child, &dst_child).is_err() {
-                std::fs::copy(&src_child, &dst_child)?;
-            }
+        } else if file_type.is_file() && cow_clone_file(&src_child, &dst_child).is_err() {
+            std::fs::copy(&src_child, &dst_child)?;
         }
     }
     Ok(())
@@ -743,7 +744,7 @@ fn windows_refs_clone_file(src: &Path, dst: &Path) -> Result<()> {
 
     // ReFS requires cluster-aligned byte counts (commonly 4 KiB or 64 KiB); round up to 64 KiB.
     const CLUSTER_ALIGN: u64 = 65_536;
-    let aligned = ((src_len + CLUSTER_ALIGN - 1) / CLUSTER_ALIGN) * CLUSTER_ALIGN;
+    let aligned = src_len.div_ceil(CLUSTER_ALIGN) * CLUSTER_ALIGN;
     let data = DuplicateExtentsData {
         file_handle: src_file.as_raw_handle() as HANDLE,
         source_file_offset: 0,

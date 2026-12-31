@@ -6,11 +6,11 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 authors = ["KiteSpace Contributors"]
-repository = "https://github.com/kite-code/kite-space"
+repository = "https://github.com/matiasts4/kite-space"
 
 [workspace.dependencies]
 hex = "0.4"

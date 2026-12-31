@@ -149,10 +149,10 @@ pub fn detect_package_managers(repo_root: &Path) -> Vec<String> {
     if repo_root.join("package-lock.json").is_file() || repo_root.join("package.json").is_file() {
         found.push("npm".to_string());
     }
-    if repo_root.join("uv.lock").is_file() || repo_root.join("pyproject.toml").is_file() {
-        if program_exists("uv") || repo_root.join("uv.lock").is_file() {
-            found.push("uv".to_string());
-        }
+    if (repo_root.join("uv.lock").is_file() || repo_root.join("pyproject.toml").is_file())
+        && (program_exists("uv") || repo_root.join("uv.lock").is_file())
+    {
+        found.push("uv".to_string());
     }
     if repo_root.join("Cargo.toml").is_file()
         || repo_root.join("src-tauri").join("Cargo.toml").is_file()

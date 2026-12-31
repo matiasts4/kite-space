@@ -581,7 +581,7 @@ fn claim_targets_overlap(a: &str, b: &str) -> bool {
 }
 
 pub fn estimate_tokens(text: &str) -> usize {
-    (text.chars().count() + 3) / 4
+    text.chars().count().div_ceil(4)
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
