@@ -11,10 +11,20 @@ description = "Stateless CLI implementing the KiteSpace open standard for agenti
 name = "kite-space"
 path = "src/main.rs"
 
+[features]
+default = ["semantic"]
+semantic = ["dep:kite-space-semantic"]
+
 [dependencies]
 kite-space-core = { path = "../kite-space-core" }
+kite-space-hosts = { path = "../kite-space-hosts" }
+kite-space-mcp = { path = "../kite-space-mcp" }
+kite-space-semantic = { path = "../kite-space-semantic", optional = true }
 serde.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
 
 [dev-dependencies]
 tempfile.workspace = true
