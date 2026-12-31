@@ -5,6 +5,7 @@ use std::process::{Command, Output, Stdio};
 
 /// Constructs a `Command` that never allocates a visible Windows console window.
 pub fn hidden_command<S: AsRef<OsStr>>(program: S) -> Command {
+    #[allow(unused_mut)]
     let mut cmd = Command::new(program);
     #[cfg(windows)]
     {
