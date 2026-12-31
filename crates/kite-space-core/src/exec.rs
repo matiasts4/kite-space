@@ -150,7 +150,8 @@ fn is_hex_sha(s: &str) -> bool {
     (len == 40 || len == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Fast-path `HEAD` SHA resolution from `.git/HEAD` + loose ref (falls back to `git rev-parse --verify`).
+/// Fast-path SHA resolution from `.git/HEAD` or loose refs under `git_common_dir`
+/// (falls back to `git rev-parse --verify`).
 pub fn resolve_ref_sha_fast(repo_root: &Path, git_common_dir: &Path, git_ref: &str) -> Option<String> {
     if git_ref == "HEAD" {
         if let Some(git_dir) = resolve_slot_git_dir_fast(repo_root) {
@@ -171,6 +172,14 @@ pub fn resolve_ref_sha_fast(repo_root: &Path, git_common_dir: &Path, git_ref: &s
                         }
                     }
                 }
+            }
+        }
+    } else if git_ref.starts_with("refs/") && !git_ref.contains("..") {
+        let ref_path = git_common_dir.join(git_ref);
+        if let Ok(sha_raw) = std::fs::read_to_string(&ref_path) {
+            let sha = sha_raw.trim();
+            if is_hex_sha(sha) {
+                return Some(sha.to_string());
             }
         }
     }

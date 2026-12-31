@@ -1,21 +1,25 @@
+pub mod config;
 pub mod error;
 pub mod exec;
 pub mod fs_probe;
+pub mod lifecycle;
 pub mod peer;
 pub mod physical;
 pub mod store;
+mod store_migrate;
 pub mod transaction;
 pub mod types;
 pub mod validate;
 
-use crate::error::Result;
+use crate::error::{Result, SpaceError};
 use crate::exec::{normalize_native_path, resolve_repo_paths};
 use crate::fs_probe::build_probe_info;
 use crate::store::SpaceStore;
 use crate::types::{
-    AbortOutcome, BeginRequest, BeginResult, ClaimKind, ClaimMode, ClaimRecord, InspectMode,
-    InspectResult, LandOutcome, LandRequest, OverlapReport, PoolPruneResult, PoolStatus, ProbeInfo,
-    RadarSnapshot, SlotRecord, SyncResult, TransactionRecord,
+    AbortOutcome, BeginRequest, BeginResult, ClaimKind, ClaimMode, ClaimRecord, DoctorReport,
+    InspectMode, InspectResult, LandOutcome, LandRequest, OverlapReport, ParkOutcome,
+    PoolPruneResult, PoolStatus, ProbeInfo, RadarSnapshot, RebaseOutcome, SlotRecord, SyncResult,
+    TransactionRecord, VerificationEvidence,
 };
 use std::path::{Path, PathBuf};
 
@@ -99,12 +103,115 @@ impl KiteSpaceEngine {
         )
     }
 
+    pub fn begin_with_options(
+        &self,
+        req: BeginRequest,
+        slug: Option<String>,
+        parent_tx_id: Option<String>,
+    ) -> Result<BeginResult> {
+        transaction::begin_transaction_with_options(
+            &self.repo_root,
+            &self.git_common_dir,
+            &self.state_dir,
+            &self.store,
+            req,
+            slug,
+            parent_tx_id,
+        )
+    }
+
     pub fn get_transaction(&self, tx_id: &str) -> Result<TransactionRecord> {
         self.store.get_transaction(tx_id)
     }
 
+    /// Resolves a transaction by explicit `tx_id`, explicit `slug`, `KITE_SPACE_TX_ID` env var,
+    /// or `cwd` inside a live slot's `workspace_path`.
+    pub fn resolve_tx_ref(
+        &self,
+        tx_or_slug: Option<&str>,
+        cwd: Option<&Path>,
+    ) -> Result<TransactionRecord> {
+        if let Some(raw) = tx_or_slug.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(tx) = self.store.get_transaction(raw) {
+                return Ok(tx);
+            }
+            if let Some(tx) = self.store.get_transaction_by_slug(raw)? {
+                return Ok(tx);
+            }
+            return Err(SpaceError::not_found(format!(
+                "transaction or slug not found: '{raw}'"
+            )));
+        }
+        if let Ok(env_id) = std::env::var("KITE_SPACE_TX_ID") {
+            let trimmed = env_id.trim();
+            if !trimmed.is_empty() {
+                if let Ok(tx) = self.store.get_transaction(trimmed) {
+                    return Ok(tx);
+                }
+                if let Some(tx) = self.store.get_transaction_by_slug(trimmed)? {
+                    return Ok(tx);
+                }
+            }
+        }
+        if let Some(dir) = cwd {
+            if let Some(tx) = self.store.find_tx_by_cwd(dir)? {
+                return Ok(tx);
+            }
+        }
+        Err(SpaceError::not_found(
+            "unable to resolve transaction (pass tx_id/slug, set KITE_SPACE_TX_ID, or run inside a live slot)",
+        ))
+    }
+
+    pub fn list_transactions(&self, include_closed: bool) -> Result<Vec<TransactionRecord>> {
+        self.store.list_transactions(include_closed)
+    }
+
     pub fn list_actionable_transactions(&self) -> Result<Vec<TransactionRecord>> {
         self.store.list_actionable_transactions()
+    }
+
+    pub fn park(&self, tx_id: &str) -> Result<ParkOutcome> {
+        lifecycle::park_transaction(&self.repo_root, &self.state_dir, &self.store, tx_id)
+    }
+
+    pub fn resume(&self, tx_id: &str) -> Result<BeginResult> {
+        lifecycle::resume_transaction(
+            &self.repo_root,
+            &self.git_common_dir,
+            &self.state_dir,
+            &self.store,
+            tx_id,
+        )
+    }
+
+    pub fn rebase(&self, tx_id: &str, onto_ref: Option<&str>) -> Result<RebaseOutcome> {
+        lifecycle::rebase_transaction(
+            &self.repo_root,
+            &self.git_common_dir,
+            &self.state_dir,
+            &self.store,
+            tx_id,
+            onto_ref,
+        )
+    }
+
+    pub fn doctor(&self) -> Result<DoctorReport> {
+        lifecycle::doctor(&self.repo_root, &self.state_dir, &self.store)
+    }
+
+    pub fn run_configured_verify(
+        &self,
+        tx_id: &str,
+        check_name: Option<&str>,
+    ) -> Result<Vec<VerificationEvidence>> {
+        config::run_configured_verify(
+            &self.repo_root,
+            &self.state_dir,
+            &self.store,
+            tx_id,
+            check_name,
+        )
     }
 
     pub fn sync(&self, tx_id: &str, extra_deltas: &[String]) -> Result<SyncResult> {

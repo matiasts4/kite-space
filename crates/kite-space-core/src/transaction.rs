@@ -1,10 +1,13 @@
+use crate::config::{
+    build_slot_env, check_protected_paths, copy_env_files, load_config, run_shell_command,
+};
 use crate::error::{ErrorCode, Result, SpaceError};
 use crate::exec::{
     git_has_author_identity, git_trimmed, normalize_native_path, resolve_ref_sha_fast,
     resolve_slot_git_dir_fast, run_git, run_git_checked, run_git_checked_with_env,
     run_git_hash_object_stdin, run_git_with_env,
 };
-use crate::fs_probe::{compute_strategies, detect_filesystem, resolve_shared_cargo_target_dir};
+use crate::fs_probe::{compute_strategies, detect_filesystem};
 use crate::physical::{acquire_slot, release_slot};
 use crate::store::{now_unix_secs, SpaceStore};
 use crate::types::{
@@ -13,7 +16,7 @@ use crate::types::{
 };
 use crate::validate::{normalize_target_ref, validate_id};
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -33,6 +36,18 @@ pub fn begin_transaction(
     store: &SpaceStore,
     req: BeginRequest,
 ) -> Result<BeginResult> {
+    begin_transaction_with_options(repo_root, git_common_dir, state_dir, store, req, None, None)
+}
+
+pub fn begin_transaction_with_options(
+    repo_root: &Path,
+    git_common_dir: &Path,
+    state_dir: &Path,
+    store: &SpaceStore,
+    req: BeginRequest,
+    explicit_slug: Option<String>,
+    parent_tx_id: Option<String>,
+) -> Result<BeginResult> {
     let agent_id = validate_id("agent_id", &req.agent_id)?;
     let intent = req.intent.trim().to_string();
     if intent.is_empty() {
@@ -44,6 +59,11 @@ pub fn begin_transaction(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
+
+    let parent_tx_id = match parent_tx_id.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => Some(validate_id("parent_tx_id", raw)?),
+        _ => None,
+    };
 
     let base_ref = req.base_ref.as_deref().unwrap_or("HEAD");
     let base_sha = resolve_ref_sha_fast(repo_root, git_common_dir, base_ref).ok_or_else(|| {
@@ -57,9 +77,13 @@ pub fn begin_transaction(
         _ => DEFAULT_INTEGRATION_REF.to_string(),
     };
 
+    let cfg = load_config(repo_root)?;
     let fs_name = detect_filesystem(state_dir);
     let (recommended, _) = compute_strategies(&fs_name);
-    let requested_strategy = req.strategy.unwrap_or(recommended);
+    let requested_strategy = req
+        .strategy
+        .or_else(|| cfg.as_ref().and_then(|c| c.workspace.strategy))
+        .unwrap_or(recommended);
 
     let acquired = acquire_slot(
         repo_root,
@@ -71,6 +95,22 @@ pub fn begin_transaction(
         &req.scope,
         req.deps,
     )?;
+    let slot_path = PathBuf::from(&acquired.slot.path);
+
+    if let Some(ref c) = cfg {
+        if let Err(err) = copy_env_files(repo_root, &slot_path, &c.workspace.copy_env) {
+            let _ = release_slot(repo_root, store, &acquired.slot.slot_id, false, true);
+            return Err(err);
+        }
+    }
+
+    let slug_seed = explicit_slug
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&intent);
+    let slug = store.generate_unique_slug(slug_seed)?;
+    let slot_index = store.allocate_slot_index()?;
 
     let tx_id = format!("tx-{}", &Uuid::new_v4().simple().to_string()[..12]);
     let now = now_unix_secs();
@@ -79,6 +119,9 @@ pub fn begin_transaction(
         tx_id: tx_id.clone(),
         slot_id: Some(acquired.slot.slot_id.clone()),
         workspace_path: Some(acquired.slot.path.clone()),
+        slug: Some(slug),
+        slot_index: Some(slot_index),
+        parent_tx_id,
         agent_id,
         role,
         intent,
@@ -100,17 +143,20 @@ pub fn begin_transaction(
         return Err(err);
     }
 
-    let mut env = BTreeMap::new();
-    env.insert("KITE_SPACE_TX_ID".to_string(), tx_id);
-    env.insert(
-        "KITE_SPACE_STATE_DIR".to_string(),
-        state_dir.to_string_lossy().to_string(),
-    );
-    if let Some(target_dir) = resolve_shared_cargo_target_dir(repo_root) {
-        env.insert(
-            "CARGO_TARGET_DIR".to_string(),
-            target_dir.to_string_lossy().to_string(),
-        );
+    let env = build_slot_env(repo_root, state_dir, &tx_id, Some(slot_index), cfg.as_ref());
+
+    if let Some(post_create) = cfg.as_ref().and_then(|c| c.hooks.post_create.as_ref()) {
+        let trimmed = post_create.trim();
+        if !trimmed.is_empty() {
+            let (code, _) = run_shell_command(&slot_path, trimmed, &env)?;
+            if code != 0 {
+                let _ = release_slot(repo_root, store, &acquired.slot.slot_id, false, true);
+                let _ = store.set_tx_state(&tx_id, TxState::Aborted, None, true);
+                return Err(SpaceError::invalid(format!(
+                    "post_create hook failed with exit code {code}: '{trimmed}'"
+                )));
+            }
+        }
     }
 
     Ok(BeginResult {
@@ -262,7 +308,10 @@ pub fn land_transaction(
                 tx.state.as_str()
             )));
         }
-        if req.require_evidence {
+        let cfg = load_config(repo_root)?;
+        let require_evidence =
+            req.require_evidence || cfg.as_ref().map(|c| c.verify.require_on_land).unwrap_or(false);
+        if require_evidence {
             let has_passing = !tx.evidence.is_empty() && tx.evidence.iter().all(|e| e.exit_code == 0);
             if !has_passing {
                 return Err(SpaceError::new(
@@ -329,6 +378,24 @@ pub fn land_transaction(
             });
         }
 
+        // Enforce .kitespace.toml protected_paths before landing.
+        check_protected_paths(cfg.as_ref(), &files_changed)?;
+
+        if !req.dry_run {
+            if let Some(pre_land) = cfg.as_ref().and_then(|c| c.hooks.pre_land.as_ref()) {
+                let trimmed = pre_land.trim();
+                if !trimmed.is_empty() {
+                    let env = build_slot_env(repo_root, state_dir, &tx_id, tx.slot_index, cfg.as_ref());
+                    let (code, _) = run_shell_command(&slot_path, trimmed, &env)?;
+                    if code != 0 {
+                        return Err(SpaceError::invalid(format!(
+                            "pre_land hook failed with exit code {code}: '{trimmed}'"
+                        )));
+                    }
+                }
+            }
+        }
+
         match req.mode {
             LandMode::RefCommit => land_via_ref_commit(
                 repo_root,
@@ -375,7 +442,8 @@ fn land_via_ref_commit(
         &format!("kite-space snapshot {}", tx.tx_id),
     )?;
 
-    let existing_target = git_trimmed(repo_root, &["rev-parse", "--verify", target_ref]);
+    let common_dir = resolve_slot_git_dir_fast(repo_root).unwrap_or_else(|| repo_root.join(".git"));
+    let existing_target = resolve_ref_sha_fast(repo_root, &common_dir, target_ref);
     let (merged_tree, parent_sha, expected_old) = match existing_target {
         None => (tx_tree.to_string(), tx.base_sha.clone(), ZERO_OID.to_string()),
         Some(ref t_sha) if t_sha == &tx.base_sha => {
@@ -596,7 +664,9 @@ fn land_via_apply_working_tree(
         )));
     }
 
-    let head_sha = git_trimmed(repo_root, &["rev-parse", "HEAD"]).unwrap_or_else(|| tx.base_sha.clone());
+    let common_dir = resolve_slot_git_dir_fast(repo_root).unwrap_or_else(|| repo_root.join(".git"));
+    let head_sha = resolve_ref_sha_fast(repo_root, &common_dir, "HEAD")
+        .unwrap_or_else(|| tx.base_sha.clone());
     let manifest_ref = write_manifest_ref(repo_root, store, tx, target_ref, &head_sha, &files_changed)?;
 
     let (slot_recycled, slot_removed) = if let Some(ref slot_id) = tx.slot_id {
@@ -629,7 +699,7 @@ fn land_via_apply_working_tree(
 
 /// Captures the transaction's complete tree OID into an isolated temporary index file,
 /// preserving `SKIP_WORKTREE` bits on sparse-checkout slots and excluding untracked hydrated deps.
-fn capture_transaction_tree(
+pub(crate) fn capture_transaction_tree(
     repo_root: &Path,
     state_dir: &Path,
     slot_path: &Path,
@@ -755,7 +825,7 @@ fn path_exists_unignored(slot_path: &Path, rel: &str) -> bool {
     !ignored
 }
 
-fn create_commit_tree(repo_root: &Path, tree: &str, parent: &str, message: &str) -> Result<String> {
+pub(crate) fn create_commit_tree(repo_root: &Path, tree: &str, parent: &str, message: &str) -> Result<String> {
     let mut args: Vec<&str> = Vec::new();
     if !git_has_author_identity(repo_root) {
         args.extend([
@@ -769,7 +839,7 @@ fn create_commit_tree(repo_root: &Path, tree: &str, parent: &str, message: &str)
     Ok(run_git_checked(repo_root, &args)?.trim().to_string())
 }
 
-fn parse_merge_tree_conflicts(stdout: &str) -> Vec<String> {
+pub(crate) fn parse_merge_tree_conflicts(stdout: &str) -> Vec<String> {
     let mut conflicts = BTreeSet::new();
     for line in stdout.lines().skip(1) {
         let trimmed = line.trim();
