@@ -298,7 +298,7 @@ fn cli_porcelain_semantic_deltas_conflicts_park_resume_land() {
 
     // 3. Park, list, resume, and land sig-a.
     let (c, parked) = run_cli(&root, &["park", "sig-a"]);
-    assert_eq!(c, 0);
+    assert_eq!(c, 0, "park failed: {parked}");
     assert_eq!(parked["data"]["slotRecycled"], true);
 
     let (c, ls) = run_cli(&root, &["ls"]);
@@ -461,7 +461,7 @@ fn cli_arena_compare_ui_doctor_and_stacked_land() {
     assert_eq!(c, 0);
 
     let (c, stacked) = run_cli(&root, &["land", "stack-2", "--stack"]);
-    assert_eq!(c, 0);
+    assert_eq!(c, 0, "land --stack failed: {stacked}");
     assert_eq!(stacked["command"], "land.stack");
     assert_eq!(stacked["data"].as_array().unwrap().len(), 2);
 }

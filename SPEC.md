@@ -251,20 +251,33 @@ Error:
 ### Command Reference (v1.0)
 - `kite-space probe [--json]`
 - `kite-space matrix [--json]`
-- `kite-space setup [--host <name>] [--json]`
-- `kite-space up --agent <id> --intent <text> [--slug <name>] [--parent <tx-id>] [--json]`
-- `kite-space begin --agent <id> --intent <text> [--role <role>] [--slug <name>] [--base <ref>] [--target <ref>] [--scope <dir>...] [--strategy auto|cow|overlay|warm-pool|plain] [--deps auto|readonly|none] [--json]`
-- `kite-space park <tx-id> [--json]`
-- `kite-space resume <tx-id> [--json]`
-- `kite-space arena --agents <a,b> --intent <text> [--base <ref>] [--json]`
+- `kite-space setup [--host <name>...] [--mode optimal|hooks|mcp|full] [--dry-run] [--json]`
+- `kite-space rollback [--id <backup-id>] [--json]`
+- `kite-space export-plugin --host <name> --out <dir> [--json]`
+- `kite-space up "<intent>" [--slug <name>] [--from <ref|tx:<slug>>] [--target <ref>] [--scope <dir>...] [--strategy auto|cow|overlay|warm-pool|plain] [--deps auto|readonly|none] [--json]`
+- `kite-space ls [--all] [--json]`
+- `kite-space diff [tx-or-slug] [--json]`
+- `kite-space shell [tx-or-slug] [--print-env]`
+- `kite-space run "<intent>" [--slug <name>] -- <cmd...>`
+- `kite-space park [tx-or-slug] [--json]`
+- `kite-space resume <tx-or-slug> [--json]`
+- `kite-space rebase [tx-or-slug] [--onto <ref>] [--json]`
+- `kite-space doctor [--json]`
+- `kite-space pr <number> [--remote <name>] [--json]`
+- `kite-space ui [--once]`
+- `kite-space arena "<intent>" --run "<cmd1>" --run "<cmd2>" [--verify] [--json]`
+- `kite-space compare <tx1> <tx2>... [--json]`
+- `kite-space mcp [--tools core|full] [--allow-repo <path>...]`
+- `kite-space serve --http [--bind 127.0.0.1:7842] [--token <tok>] --allow-repo <path>...`
+- `kite-space begin --agent <id> --intent <text> [--role <role>] [--base <ref>] [--target <ref>] [--scope <dir>...] [--strategy auto|cow|overlay|warm-pool|plain] [--deps auto|readonly|none] [--json]`
 - `kite-space claim <tx-id> (--path <p> | --glob <g> | --symbol <s>) [--mode write|read_dep|contract] [--note <text>] [--json]`
 - `kite-space unclaim <tx-id> --claim-id <id> [--json]`
-- `kite-space sync <tx-id> [--delta <sig>...] [--json]`
+- `kite-space sync [tx-or-slug] [--delta <sig>...] [--json]`
 - `kite-space radar [--exclude <tx-id>] [--since-seq <N>] [--format compact|json] [--max-tokens 250]`
 - `kite-space inspect <tx-id> (--summary | --diff | --file <rel-path> [--lines A-B]) [--max-bytes 16384] [--json]`
-- `kite-space check-overlap <tx-id> [--paths <p>...] [--pre-land] [--json]`
-- `kite-space verify <tx-id> --check <name> --exit-code <N> [--cmd <str>] [--digest <hash>] [--json]`
-- `kite-space land <tx-id> [--target <ref>] [--mode ref-commit|apply-working-tree] [--message <msg>] [--require-evidence] [--dry-run] [--keep-slot] [--json]`
+- `kite-space check-overlap [tx-or-slug] [--paths <p>...] [--pre-land] [--json]`
+- `kite-space verify [tx-or-slug] (--check <name> --exit-code <N> [--cmd <str>] [--digest <hash>] | --run [check-name]) [--json]`
+- `kite-space land [tx-or-slug] [--target <ref>] [--mode ref-commit|apply-working-tree] [--message <msg>] [--require-evidence] [--dry-run] [--keep-slot] [--stack] [--json]`
 - `kite-space abort <tx-id> [--discard-dirty] [--json]`
 - `kite-space pool <status | warm --count <N> | prune [--stale-secs <N>]> [--json]`
 - `kite-space hook <claude-worktree-create | claude-worktree-remove | subagent-start | post-tool-use>`

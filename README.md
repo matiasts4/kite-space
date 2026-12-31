@@ -58,21 +58,22 @@ kite-space matrix
 kite-space setup
 
 # 2. Provision an isolated workspace and start a transaction
-kite-space up --agent hunter-1 --intent "Refactor auth parser" --slug auth-parser --json
+kite-space up "Refactor auth parser" --slug auth-parser --json
 
 # 3. Check sibling agents (Level 0 Radar, ~150-300 tokens)
-kite-space radar --exclude <tx-id> --format compact
+kite-space radar --exclude auth-parser --format compact
 
 # 4. Park idle work to a checkpoint ref and resume later
-kite-space park <tx-id> --json
-kite-space resume <tx-id> --json
+kite-space park auth-parser --json
+kite-space resume auth-parser --json
 
 # 5. Check overlaps (paths + semantic symbols) and land atomically
-kite-space check-overlap <tx-id> --pre-land --json
-kite-space land <tx-id> --require-evidence --message "feat(auth): refactor parser" --json
+kite-space check-overlap auth-parser --pre-land --json
+kite-space land auth-parser --require-evidence --message "feat(auth): refactor parser" --json
 
-# 6. Spawn competing implementations from the same base commit
-kite-space arena --agents "coder-a,coder-b" --intent "Optimize cache lookup" --json
+# 6. Spawn competing implementations from the same base commit and compare
+kite-space arena "Optimize cache lookup" --run "cargo test" --run "cargo test --release" --json
+kite-space compare <tx-a> <tx-b>
 ```
 
 ---

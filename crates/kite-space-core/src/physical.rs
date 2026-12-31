@@ -274,6 +274,20 @@ fn provision_overlayfs_slot(
     if !program_exists("fuse-overlayfs") || !scope_dirs.is_empty() {
         return Err(SpaceError::invalid("overlayfs unavailable for requested configuration"));
     }
+    // Never mount lowerdir=repo_root inside repo_root itself (e.g. .git/kite-space/slots/),
+    // which would create a recursive self-mount over .git and state.db.
+    if slot_path.starts_with(repo_root) {
+        return Err(SpaceError::invalid(
+            "overlayfs requires KITE_SPACE_ROOT outside repository root to avoid recursive mount",
+        ));
+    }
+    // Lowerdir exposes repo_root's checked-out HEAD; fall back to a worktree for other base SHAs.
+    let head_sha = git_trimmed(repo_root, &["rev-parse", "HEAD"]);
+    if head_sha.as_deref() != Some(base_sha) {
+        return Err(SpaceError::invalid(
+            "overlayfs base_sha differs from repo HEAD; falling back to worktree",
+        ));
+    }
     let parent = slot_path
         .parent()
         .ok_or_else(|| SpaceError::invalid("invalid overlay slot path"))?;
@@ -303,7 +317,6 @@ fn provision_overlayfs_slot(
         let _ = std::fs::remove_dir_all(slot_path);
         return Err(SpaceError::invalid("fuse-overlayfs mount failed"));
     }
-    let _ = base_sha;
     Ok(())
 }
 
@@ -392,9 +405,7 @@ pub fn release_slot(
             && current_head.is_some()
             && slot.base_sha.as_deref() == current_head.as_deref()
             && is_warm_slot_ready_fast(&slot_path, current_head.as_deref().unwrap_or(""));
-        if already_at_head
-            && git_trimmed(&slot_path, &["--no-optional-locks", "status", "--porcelain"]).is_none()
-        {
+        if already_at_head && is_slot_clean_for_recycle(&slot_path) {
             store.update_slot_state(
                 slot_id,
                 SlotState::Warm,
@@ -429,8 +440,7 @@ pub fn release_slot(
                 .map(|o| o.status.success())
                 .unwrap_or(false)
         };
-        let status_clean =
-            git_trimmed(&slot_path, &["--no-optional-locks", "status", "--porcelain"]).is_none();
+        let status_clean = is_slot_clean_for_recycle(&slot_path);
         if reset_ok && clean_ok && status_clean {
             store.update_slot_state(
                 slot_id,
@@ -446,6 +456,34 @@ pub fn release_slot(
     destroy_slot_dir(repo_root, &slot_path)?;
     store.delete_slot(slot_id)?;
     Ok((false, true))
+}
+
+/// Returns true when the slot has no uncommitted tracked/untracked changes other than preserved
+/// dependency caches/symlinks (`node_modules`, `.venv`, `.kite-space-ro-deps`).
+/// On Unix, a `.gitignore` pattern with a trailing slash (`node_modules/`) does not match a symlink,
+/// so `git status --porcelain` may report `?? node_modules` even when the slot is completely clean.
+fn is_slot_clean_for_recycle(slot_path: &Path) -> bool {
+    let Ok(out) = run_git(slot_path, &["--no-optional-locks", "status", "--porcelain"]) else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let trimmed = line.trim_end();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(rest) = trimmed.strip_prefix("?? ") else {
+            return false;
+        };
+        let rel = rest.trim().trim_matches('"').trim_end_matches('/');
+        if matches!(rel, "node_modules" | ".venv" | ".kite-space-ro-deps") {
+            continue;
+        }
+        return false;
+    }
+    true
 }
 
 pub fn pool_status(store: &SpaceStore) -> Result<PoolStatus> {

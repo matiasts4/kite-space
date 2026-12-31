@@ -11,14 +11,14 @@ Use `kite-space` whenever multiple agents, subagents, or parallel tasks work in 
 
 | Command | When to Use |
 | :--- | :--- |
-| `kite-space up --agent <id> --intent "<task>" [--slug <name>] [--json]` | Provision an isolated workspace slot and start a transaction in one step. |
+| `kite-space up "<task>" [--slug <name>] [--from <ref\|tx:<slug>>] [--json]` | Provision an isolated workspace slot and start a transaction in one step. |
 | `kite-space radar [--exclude <tx-id>] [--format compact]` | Check what sibling agents are currently touching (~150-300 tokens). Run before editing shared modules. |
 | `kite-space inspect <tx-id> (--summary \| --diff \| --file <rel-path>)` | Read-only Level 1 inspection of a specific peer's changes on demand. Never mutates the peer slot. |
 | `kite-space check-overlap <tx-id> [--paths <p>...] [--pre-land] [--json]` | Pre-write or pre-land check for path overlaps, contract/symbol conflicts, and base drift. |
-| `kite-space park <tx-id> [--json]` | Snapshot uncommitted work to a checkpoint ref (`refs/kite-space/tx/<tx-id>/head`) and release the slot for reuse. |
+| `kite-space park [tx-or-slug] [--json]` | Snapshot uncommitted work to a checkpoint ref (`refs/kite-space/tx/<tx-id>/checkpoint/<n>`) and release the slot for reuse. |
 | `kite-space resume <tx-id> [--json]` | Rehydrate a parked transaction into a fresh slot and continue editing where you left off. |
 | `kite-space land <tx-id> [--target <ref>] [--require-evidence] [--message "<msg>"] [--json]` | Perform an in-memory 3-way merge (`git merge-tree --write-tree`) and atomic CAS ref update. On exit code `3`, the slot is preserved for conflict resolution. |
-| `kite-space arena --agents <a,b> --intent "<task>" [--json]` | Spawn competing isolated workspaces from the same base commit to compare approaches before landing the winner. |
+| `kite-space arena "<task>" --run "<cmd1>" --run "<cmd2>" [--verify] [--json]` | Spawn competing isolated workspaces from the same base commit to compare approaches before landing the winner. |
 
 ## Rules for Agents
 

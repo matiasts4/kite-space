@@ -20,7 +20,7 @@ This wires:
 
 1. **Provision an isolated workspace:**
    ```sh
-   kite-space up --agent claude-worker-1 --intent "Implement billing webhook" --slug billing-webhook --json
+   kite-space up "Implement billing webhook" --slug billing-webhook --json
    ```
 2. **Check sibling radar (~150-300 tokens) & claim paths:**
    ```sh
