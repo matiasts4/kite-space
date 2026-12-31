@@ -1,0 +1,198 @@
+namespace kite_space.core
+
+pub struct OverlapTxInput {
+    pub tx_id: str
+    pub agent_id: str
+    pub touched_files: Vec<str>
+    pub public_deltas: Vec<str>
+}
+
+priv fn list_contains(list: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn targets_overlap(a: str, b: str) -> bool {
+    a == b || glob_matches(a, b) || glob_matches(b, a)
+}
+
+// Level 2 — Pure deterministic overlap detector matching Rust peer.rs semantics.
+pub fn detect_overlaps(
+    tx_id: str,
+    my_touched_files: [str],
+    candidate_paths: [str],
+    my_claims: [ClaimRecord],
+    live_txs: [OverlapTxInput],
+    all_live_claims: [ClaimRecord],
+    drifted_target_paths: [str],
+    pre_land: bool,
+) -> OverlapReport {
+    let my_paths: Vec<str> = []
+    let i: u64 = 0u64
+    while i < candidate_paths.len() {
+        if !list_contains(my_paths, candidate_paths[i]) {
+            my_paths.push(candidate_paths[i].clone())
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < my_touched_files.len() {
+        if !list_contains(my_paths, my_touched_files[j]) {
+            my_paths.push(my_touched_files[j].clone())
+        }
+        j += 1u64
+    }
+    let k: u64 = 0u64
+    while k < my_claims.len() {
+        let mc = my_claims[k]
+        if mc.kind == .Path && mc.mode == .Write && !list_contains(my_paths, mc.target) {
+            my_paths.push(mc.target.clone())
+        }
+        k += 1u64
+    }
+
+    let path_overlaps: Vec<PathOverlap> = []
+    let contract_overlaps: Vec<ContractOverlap> = []
+    let has_strong_path_conflict = false
+
+    let pi: u64 = 0u64
+    while pi < live_txs.len() {
+        let peer = live_txs[pi]
+        if peer.tx_id != tx_id {
+            let peer_claims: Vec<ClaimRecord> = []
+            let ci: u64 = 0u64
+            while ci < all_live_claims.len() {
+                if all_live_claims[ci].tx_id == peer.tx_id {
+                    peer_claims.push(all_live_claims[ci].clone())
+                }
+                ci += 1u64
+            }
+
+            let mi: u64 = 0u64
+            while mi < my_paths.len() {
+                let p = my_paths[mi]
+                // 1. Touched-file overlap
+                if list_contains(peer.touched_files, p) {
+                    has_strong_path_conflict = true
+                    path_overlaps.push(PathOverlap {
+                        path: p.clone()
+                        peer_tx_id: peer.tx_id.clone()
+                        peer_agent_id: peer.agent_id.clone()
+                        source: "touched"
+                    })
+                }
+                // 2. Peer claim overlap (path/glob)
+                let pci: u64 = 0u64
+                while pci < peer_claims.len() {
+                    let pc = peer_claims[pci]
+                    let matched = match pc.kind {
+                        .Path => pc.target == p
+                        .Glob => glob_matches(pc.target, p)
+                        .Symbol => false
+                    }
+                    if matched {
+                        if pc.mode == .Write {
+                            has_strong_path_conflict = true
+                        }
+                        path_overlaps.push(PathOverlap {
+                            path: p.clone()
+                            peer_tx_id: peer.tx_id.clone()
+                            peer_agent_id: peer.agent_id.clone()
+                            source: "claim"
+                        })
+                    }
+                    pci += 1u64
+                }
+                mi += 1u64
+            }
+
+            // 3. Contract overlap: read_dep <-> contract / public_deltas
+            let mci: u64 = 0u64
+            while mci < my_claims.len() {
+                let mc = my_claims[mci]
+                if mc.mode == .ReadDep {
+                    let pci2: u64 = 0u64
+                    while pci2 < peer_claims.len() {
+                        let pc = peer_claims[pci2]
+                        if pc.mode == .Contract && targets_overlap(mc.target, pc.target) {
+                            contract_overlaps.push(ContractOverlap {
+                                target: mc.target.clone()
+                                peer_tx_id: peer.tx_id.clone()
+                                peer_agent_id: peer.agent_id.clone()
+                                reason: "peer holds contract claim on '${pc.target}'"
+                            })
+                        }
+                        pci2 += 1u64
+                    }
+                    let di: u64 = 0u64
+                    while di < peer.public_deltas.len() {
+                        let delta = peer.public_deltas[di]
+                        if delta.contains(mc.target) {
+                            contract_overlaps.push(ContractOverlap {
+                                target: mc.target.clone()
+                                peer_tx_id: peer.tx_id.clone()
+                                peer_agent_id: peer.agent_id.clone()
+                                reason: "peer emitted public delta '${delta}'"
+                            })
+                        }
+                        di += 1u64
+                    }
+                } else if mc.mode == .Contract {
+                    let pci3: u64 = 0u64
+                    while pci3 < peer_claims.len() {
+                        let pc = peer_claims[pci3]
+                        if pc.mode == .ReadDep && targets_overlap(mc.target, pc.target) {
+                            contract_overlaps.push(ContractOverlap {
+                                target: mc.target.clone()
+                                peer_tx_id: peer.tx_id.clone()
+                                peer_agent_id: peer.agent_id.clone()
+                                reason: "peer declares read_dep on '${pc.target}'"
+                            })
+                        }
+                        pci3 += 1u64
+                    }
+                }
+                mci += 1u64
+            }
+        }
+        pi += 1u64
+    }
+
+    // 4. Base drift on target_ref since base_sha
+    let base_drift: Vec<str> = []
+    let bi: u64 = 0u64
+    while bi < my_paths.len() {
+        let bp = my_paths[bi]
+        if list_contains(drifted_target_paths, bp) {
+            base_drift.push(bp.clone())
+        }
+        bi += 1u64
+    }
+
+    let severity: OverlapSeverity = if !base_drift.is_empty()
+        || !contract_overlaps.is_empty()
+        || (has_strong_path_conflict && (pre_land || !candidate_paths.is_empty() || !my_touched_files.is_empty()))
+    {
+        .ConflictLikely
+    } else if !path_overlaps.is_empty() {
+        .Advisory
+    } else {
+        .None
+    }
+
+    let symbol_conflicts: Vec<str> = []
+    OverlapReport {
+        tx_id: tx_id.clone()
+        severity: severity
+        path_overlaps: path_overlaps
+        contract_overlaps: contract_overlaps
+        base_drift: base_drift
+        symbol_conflicts: symbol_conflicts
+    }
+}

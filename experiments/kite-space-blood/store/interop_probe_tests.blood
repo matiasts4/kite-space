@@ -1,0 +1,97 @@
+namespace kite_space.store
+
+// Gate 1 real cross-runtime SQLite WAL interop probe (bsqlite <-> rusqlite).
+// When KITE_SPACE_INTEROP_DB and KITE_SPACE_RUST_TX are set in the environment:
+//   1. Opens the EXACT Rust-created <repo>/.git/kite-space/state.db via bsqlite.
+//   2. Verifies journal_mode == wal.
+//   3. Reads and validates the Rust-inserted transaction, slot, and claim.
+//   4. Inserts a sibling Blood transaction ("tx-blood-interop") + claim under BEGIN IMMEDIATE.
+//   5. Updates sync fields and verifies event seq advances cleanly.
+// Afterwards, the driver invokes Rust `kite-space radar --json` on the same repo
+// to prove rusqlite reads the Blood-inserted tx back cleanly with zero corruption.
+test "Gate 1 bsqlite <-> rusqlite WAL interop probe" {
+    provide { std.sys.Host } {
+        let db_opt = std.sys.Env.var_non_empty("KITE_SPACE_INTEROP_DB")
+        let rust_tx_opt = std.sys.Env.var_non_empty("KITE_SPACE_RUST_TX")
+        if db_opt is .Some(db_path) {
+            if rust_tx_opt is .Some(rust_tx_id) {
+                let store = SpaceStore.open_file(db_path)?
+                let mode = store.journal_mode()?
+                assert mode == "wal"
+
+                let seq_before = store.latest_event_seq()?
+                assert seq_before >= 1i64
+
+                // 1. Read the Rust-created transaction back through bsqlite.
+                let rust_tx = store.get_transaction(rust_tx_id)?
+                assert rust_tx.tx_id == rust_tx_id
+                assert rust_tx.agent_id == "rust-agent"
+                assert rust_tx.state == .Active
+                assert rust_tx.slot_id is .Some(_)
+
+                // 2. Verify Rust-created claim is visible through bsqlite.
+                let rust_claims = store.list_live_claims()?
+                let found_rust_claim = false
+                let ci: u64 = 0u64
+                while ci < rust_claims.len() {
+                    if rust_claims[ci].tx_id == rust_tx_id && rust_claims[ci].target == "src/rust_mod.rs" {
+                        found_rust_claim = true
+                    }
+                    ci += 1u64
+                }
+                assert found_rust_claim
+
+                // 3. Insert a sibling Blood transaction under BEGIN IMMEDIATE.
+                let now = now_unix_secs()
+                let blood_tx = kite_space.core.TransactionRecord {
+                    schema_version: kite_space.core.SCHEMA_VERSION
+                    tx_id: "tx-blood-interop"
+                    slot_id: .None
+                    workspace_path: .None
+                    agent_id: "blood-agent"
+                    role: .Some("blood-worker")
+                    intent: "gate1 bsqlite wal interop sibling tx"
+                    base_sha: rust_tx.base_sha.clone()
+                    target_ref: rust_tx.target_ref.clone()
+                    strategy: .PlainWorktree
+                    state: .Active
+                    touched_files: ["experiments/kite-space-blood/store/store.blood"]
+                    public_deltas: ["pub fn SpaceStore.open_file()"]
+                    evidence: []
+                    landed_sha: .None
+                    heartbeat_at: now
+                    created_at: now
+                    updated_at: now
+                }
+                store.insert_transaction(blood_tx)?
+
+                // 4. Insert a sibling Blood claim under BEGIN IMMEDIATE.
+                let blood_claim = kite_space.core.ClaimRecord {
+                    claim_id: "clm-blood-1"
+                    tx_id: "tx-blood-interop"
+                    kind: .Path
+                    target: "src/shared.rs"
+                    mode: .Write
+                    note: .Some("written by blood bsqlite")
+                    created_at: now
+                    expires_at: .None
+                }
+                store.add_claim(blood_claim)?
+
+                let seq_after = store.latest_event_seq()?
+                assert seq_after >= seq_before + 2i64
+
+                let changed = store.tx_ids_changed_since(seq_before)?
+                let saw_blood = false
+                let k: u64 = 0u64
+                while k < changed.len() {
+                    if changed[k] == "tx-blood-interop" {
+                        saw_blood = true
+                    }
+                    k += 1u64
+                }
+                assert saw_blood
+            }
+        }
+    }
+}

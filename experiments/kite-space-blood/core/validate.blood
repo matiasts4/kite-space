@@ -1,0 +1,172 @@
+namespace kite_space.core
+
+priv fn is_ascii_id_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 45u8 // '-'
+        || b == 95u8 // '_'
+        || b == 46u8 // '.'
+}
+
+priv fn is_ascii_ref_byte(b: u8) -> bool {
+    is_ascii_id_byte(b) || b == 47u8 // '/'
+}
+
+priv fn all_bytes_match_id(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if !is_ascii_id_byte(s.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn all_bytes_match_ref(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if !is_ascii_ref_byte(s.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn contains_nul(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_windows_drive_prefix(s: str) -> bool {
+    if s.len() < 2u64 {
+        return false
+    }
+    let c = s.byte(0u64)
+    let is_alpha = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+    is_alpha && s.byte(1u64) == 58u8 // ':'
+}
+
+// Validates an identifier used in ref names or filesystem paths (tx_id, slot_id, agent_id).
+pub fn validate_id(label: str, raw: str) -> str fails { SpaceError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty()
+        || trimmed.len() > 96u64
+        || trimmed.starts_with("-")
+        || trimmed.contains("..")
+        || trimmed.ends_with(".lock")
+        || !all_bytes_match_id(trimmed)
+    {
+        fail SpaceError.invalid("invalid ${label}: '${trimmed}' (must be 1..96 ASCII [a-zA-Z0-9._-], no '..' or leading '-')")
+    }
+    trimmed
+}
+
+// Validates and normalizes a Git ref name (accepts refs/... or short branch names -> refs/heads/<name>).
+pub fn normalize_target_ref(raw: str) -> str fails { SpaceError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty()
+        || trimmed.len() > 200u64
+        || trimmed.starts_with("-")
+        || trimmed.contains("..")
+        || trimmed.contains("//")
+        || trimmed.contains("\\")
+        || trimmed.ends_with("/")
+        || trimmed.ends_with(".lock")
+        || trimmed.contains("@{")
+        || !all_bytes_match_ref(trimmed)
+    {
+        fail SpaceError.invalid("unsafe or invalid git ref name: '${trimmed}'")
+    }
+    if trimmed.starts_with("refs/") {
+        trimmed
+    } else {
+        "refs/heads/${trimmed}"
+    }
+}
+
+// Validates a relative path inside a workspace/slot (no absolute paths, no '..', no NUL, no '.git').
+pub fn normalize_rel_path(raw: str) -> str fails { SpaceError } {
+    let replaced = raw.trim().replace("\\", "/")
+    if replaced.is_empty() || replaced.starts_with("/") || contains_nul(replaced) {
+        fail SpaceError.path_rejected("path must be non-empty relative path: '${raw}'")
+    }
+    if is_windows_drive_prefix(replaced) {
+        fail SpaceError.path_rejected("path traversal or absolute prefix rejected: '${raw}'")
+    }
+    let parts_raw = replaced.split("/")
+    let parts: Vec<str> = []
+    let i: u64 = 0u64
+    while i < parts_raw.len() {
+        let seg = parts_raw[i]
+        if seg.is_empty() || seg == "." {
+            // Skip empty segments from repeated slashes and current-dir segments.
+        } else if seg == ".." {
+            fail SpaceError.path_rejected("path traversal or absolute prefix rejected: '${raw}'")
+        } else if seg == ".git" {
+            fail SpaceError.path_rejected("access to .git metadata is forbidden")
+        } else {
+            parts.push(seg.clone())
+        }
+        i += 1u64
+    }
+    if parts.is_empty() {
+        fail SpaceError.path_rejected("path resolved to empty relative path: '${raw}'")
+    }
+    std.text.join(parts, "/")
+}
+
+// Validates a --scope directory path for git sparse-checkout set --cone.
+pub fn normalize_scope_dir(raw: str) -> str fails { SpaceError } {
+    normalize_rel_path(raw)?
+}
+
+// Simple deterministic glob matcher supporting '*', '**', and '?' over '/' normalized paths.
+pub fn glob_matches(pattern: str, path: str) -> bool {
+    let pat = pattern.trim().replace("\\", "/")
+    let target = path.trim().replace("\\", "/")
+    if pat == target {
+        return true
+    }
+    if pat.ends_with("/**") {
+        let prefix: view str = pat[0u64..(pat.len() - 3u64)]
+        let prefix_slash = "${prefix}/"
+        return target == prefix || target.starts_with(prefix_slash)
+    }
+    wildcard_match(pat, target)
+}
+
+priv fn wildcard_match(pat: str, text: str) -> bool {
+    let p: u64 = 0u64
+    let t: u64 = 0u64
+    let star_p: Option<u64> = .None
+    let star_t: u64 = 0u64
+    while t < text.len() {
+        if p < pat.len() && (pat.byte(p) == 63u8 || pat.byte(p) == text.byte(t)) {
+            p += 1u64
+            t += 1u64
+        } else if p < pat.len() && pat.byte(p) == 42u8 {
+            star_p = .Some(p)
+            star_t = t
+            p += 1u64
+        } else if star_p is .Some(sp) {
+            p = sp + 1u64
+            star_t += 1u64
+            t = star_t
+        } else {
+            return false
+        }
+    }
+    while p < pat.len() && pat.byte(p) == 42u8 {
+        p += 1u64
+    }
+    p == pat.len()
+}

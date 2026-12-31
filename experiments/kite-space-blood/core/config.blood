@@ -1,0 +1,148 @@
+namespace kite_space.core
+
+pub struct WorkspaceConfig {
+    pub default_strategy: Option<Strategy>
+    pub deps_policy: Option<DepsPolicy>
+    pub target_ref: Option<str>
+    pub max_radar_tokens: Option<u64>
+}
+
+pub struct PortEntry {
+    pub name: str
+    pub port: u64
+}
+
+pub struct VerifyCheckEntry {
+    pub name: str
+    pub command: str
+}
+
+pub struct SpaceConfig {
+    pub workspace: WorkspaceConfig
+    pub ports: Vec<PortEntry>
+    pub verify: Vec<VerifyCheckEntry>
+}
+
+priv fn strip_toml_comment(line: str) -> str {
+    let in_double = false
+    let in_single = false
+    let i: u64 = 0u64
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == 34u8 && !in_single {
+            in_double = !in_double
+        } else if b == 39u8 && !in_double {
+            in_single = !in_single
+        } else if b == 35u8 && !in_double && !in_single {
+            let prefix: view str = line[0u64..i]
+            return prefix.trim()
+        }
+        i += 1u64
+    }
+    line.trim()
+}
+
+priv fn unquote_toml_str(raw: str) -> str {
+    let t = raw.trim()
+    if t.len() >= 2u64 {
+        let first = t.byte(0u64)
+        let last = t.byte(t.len() - 1u64)
+        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) {
+            let inner: view str = t[1u64..(t.len() - 1u64)]
+            return inner.to_owned()
+        }
+    }
+    t
+}
+
+priv fn parse_u64_ascii(raw: str) -> Option<u64> {
+    let t = raw.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < t.len() {
+        let b = t.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+// Pure lightweight parser for .kitespace.toml covering [workspace], [ports], and [verify].
+pub fn parse_space_config(src: str) -> SpaceConfig {
+    let default_strategy: Option<Strategy> = .None
+    let deps_policy: Option<DepsPolicy> = .None
+    let target_ref: Option<str> = .None
+    let max_radar_tokens: Option<u64> = .None
+    let ports: Vec<PortEntry> = []
+    let verify: Vec<VerifyCheckEntry> = []
+    let section = ""
+
+    let at: u64 = 0u64
+    while at < src.len() {
+        let start = at
+        let end = std.bytes.next_line(src, mut at)
+        let raw_line: view str = src[start..end]
+        let line = strip_toml_comment(raw_line.to_owned())
+        if line.is_empty() {
+            continue
+        }
+        if line.starts_with("[") && line.ends_with("]") && line.len() >= 2u64 {
+            let sec_view: view str = line[1u64..(line.len() - 1u64)]
+            section = std.text.ascii_lower_str(sec_view.trim())
+            continue
+        }
+        let eq_pos = line.find("=") catch { NotFound => continue }
+        let key_view: view str = line[0u64..eq_pos]
+        let val_view: view str = line[(eq_pos + 1u64)..line.len()]
+        let key = key_view.trim()
+        let val = val_view.trim()
+
+        if section == "workspace" {
+            let key_lower = std.text.ascii_lower_str(key)
+            let unq = unquote_toml_str(val)
+            match key_lower {
+                "strategy" | "default_strategy" => {
+                    default_strategy = Strategy.parse_opt(unq)
+                }
+                "deps" | "deps_policy" => {
+                    deps_policy = DepsPolicy.parse(unq)
+                }
+                "target_ref" | "target" => {
+                    if !unq.is_empty() {
+                        target_ref = .Some(unq)
+                    }
+                }
+                "max_radar_tokens" => {
+                    max_radar_tokens = parse_u64_ascii(unq)
+                }
+                _ => {}
+            }
+        } else if section == "ports" {
+            if parse_u64_ascii(val) is .Some(port_num) {
+                ports.push(PortEntry { name: key, port: port_num })
+            }
+        } else if section == "verify" {
+            let cmd = unquote_toml_str(val)
+            if !key.is_empty() && !cmd.is_empty() {
+                verify.push(VerifyCheckEntry { name: key, command: cmd })
+            }
+        }
+    }
+
+    SpaceConfig {
+        workspace: WorkspaceConfig {
+            default_strategy: default_strategy
+            deps_policy: deps_policy
+            target_ref: target_ref
+            max_radar_tokens: max_radar_tokens
+        }
+        ports: ports
+        verify: verify
+    }
+}

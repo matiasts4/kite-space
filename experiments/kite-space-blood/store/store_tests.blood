@@ -1,0 +1,178 @@
+namespace kite_space.store
+
+test "SpaceStore initializes exact SPEC.md WAL schema and counts" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("ks-store-init-")?
+        defer std.r#test.TempDir.close(move td)?
+        let state_dir = td.join("state")?
+        let store = SpaceStore.open(state_dir)?
+
+        let mode = store.journal_mode()?
+        assert mode == "wal"
+
+        let (warm, active) = store.counts()?
+        assert warm == 0u64
+        assert active == 0u64
+        assert store.latest_event_seq()? == 0i64
+    }
+}
+
+test "SpaceStore slot upsert and atomic BEGIN IMMEDIATE lease_warm_slot" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("ks-store-slot-")?
+        defer std.r#test.TempDir.close(move td)?
+        let state_dir = td.join("state")?
+        let store = SpaceStore.open(state_dir)?
+
+        let s1 = kite_space.core.SlotRecord {
+            slot_id: "slot-1"
+            path: "/tmp/ks/slot-1"
+            strategy: .WarmPool
+            state: .Warm
+            base_sha: .Some("aaa111")
+            dep_fingerprint: .Some("dep-a")
+            sparse_hash: .None
+            last_used_at: 100i64
+        }
+        store.upsert_slot(s1)?
+
+        let s2 = kite_space.core.SlotRecord {
+            slot_id: "slot-2"
+            path: "/tmp/ks/slot-2"
+            strategy: .WarmPool
+            state: .Warm
+            base_sha: .Some("aaa111")
+            dep_fingerprint: .Some("dep-b")
+            sparse_hash: .Some("sp-1")
+            last_used_at: 90i64
+        }
+        store.upsert_slot(s2)?
+
+        let (warm0, _) = store.counts()?
+        assert warm0 == 2u64
+
+        let leased_opt = store.lease_warm_slot(.WarmPool, .Some("dep-b"), .Some("sp-1"))?
+        assert leased_opt is .Some(_)
+        if leased_opt is .Some(l) {
+            assert l.slot_id == "slot-2"
+            assert l.state == .Leased
+        }
+
+        let (warm1, _) = store.counts()?
+        assert warm1 == 1u64
+
+        let fetched = store.get_slot("slot-2")?
+        if fetched is .Some(f) {
+            assert f.state == .Leased
+        } else {
+            std.test.fail_msg("expected slot-2 to exist")
+        }
+
+        let all = store.list_slots()?
+        assert all.len() == 2u64
+    }
+}
+
+test "SpaceStore transactions, sync, evidence, claims, and event seq" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("ks-store-tx-")?
+        defer std.r#test.TempDir.close(move td)?
+        let state_dir = td.join("state")?
+        let store = SpaceStore.open(state_dir)?
+
+        let slot = kite_space.core.SlotRecord {
+            slot_id: "slot-tx"
+            path: "/tmp/ks/slot-tx"
+            strategy: .PlainWorktree
+            state: .Leased
+            base_sha: .Some("deadbeef")
+            dep_fingerprint: .None
+            sparse_hash: .None
+            last_used_at: 1000i64
+        }
+        store.upsert_slot(slot)?
+
+        let rec = kite_space.core.TransactionRecord {
+            schema_version: kite_space.core.SCHEMA_VERSION
+            tx_id: "tx-blood-1"
+            slot_id: .Some("slot-tx")
+            workspace_path: .None
+            agent_id: "agent-blood"
+            role: .Some("backend")
+            intent: "implement bsqlite store"
+            base_sha: "deadbeef"
+            target_ref: "refs/heads/main"
+            strategy: .PlainWorktree
+            state: .Active
+            touched_files: []
+            public_deltas: []
+            evidence: []
+            landed_sha: .None
+            heartbeat_at: 1000i64
+            created_at: 1000i64
+            updated_at: 1000i64
+        }
+        store.insert_transaction(rec)?
+
+        let seq_after_begin = store.latest_event_seq()?
+        assert seq_after_begin == 1i64
+
+        let fetched = store.get_transaction("tx-blood-1")?
+        assert fetched.agent_id == "agent-blood"
+        assert fetched.workspace_path == .Some("/tmp/ks/slot-tx")
+        assert fetched.state == .Active
+
+        let live = store.list_live_transactions()?
+        assert live.len() == 1u64
+        let actionable = store.list_actionable_transactions()?
+        assert actionable.len() == 1u64
+
+        let touched: Vec<str> = []
+        touched.push("store/store.blood")
+        let deltas: Vec<str> = []
+        deltas.push("pub fn SpaceStore.open()")
+        let _ = store.update_sync("tx-blood-1", touched, deltas)?
+
+        let synced = store.get_transaction("tx-blood-1")?
+        assert synced.touched_files.len() == 1u64
+        assert synced.touched_files[0u64] == "store/store.blood"
+        assert synced.public_deltas.len() == 1u64
+
+        let ev = kite_space.core.VerificationEvidence {
+            check: "unit"
+            command: .Some("blood test")
+            exit_code: 0i32
+            digest: .Some("abc123")
+            tree_hash: .None
+            verified_at: 1010i64
+        }
+        let verified = store.append_evidence("tx-blood-1", ev)?
+        assert verified.state == .Verifying
+        assert verified.evidence.len() == 1u64
+
+        let claim = kite_space.core.ClaimRecord {
+            claim_id: "clm-1"
+            tx_id: "tx-blood-1"
+            kind: .Path
+            target: "store/store.blood"
+            mode: .Write
+            note: .Some("active edit")
+            created_at: 1020i64
+            expires_at: .None
+        }
+        store.add_claim(claim)?
+
+        let claims = store.list_live_claims()?
+        assert claims.len() == 1u64
+        assert claims[0u64].claim_id == "clm-1"
+
+        let changed = store.tx_ids_changed_since(seq_after_begin)?
+        assert changed.len() == 1u64
+        assert changed[0u64] == "tx-blood-1"
+
+        let removed = store.remove_claim("tx-blood-1", "clm-1")?
+        assert removed
+        let claims_after = store.list_live_claims()?
+        assert claims_after.is_empty()
+    }
+}

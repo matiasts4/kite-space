@@ -1,0 +1,297 @@
+namespace kite_space.core
+
+test "enums round-trip and error exit codes match SPEC.md" {
+    assert Strategy.parse_opt("cow-reflink") == .Some(.CowReflink)
+    assert Strategy.parse_opt("WARM") == .Some(.WarmPool)
+    assert Strategy.parse_opt("overlay") == .Some(.Overlayfs)
+    assert Strategy.parse_opt("plain") == .Some(.PlainWorktree)
+    assert Strategy.parse_opt("unknown") == .None
+
+    assert Strategy.as_str(.CowReflink) == "cow-reflink"
+    assert Strategy.as_str(.WarmPool) == "warm-pool"
+
+    assert DepsPolicy.parse("readonly") == .Some(.Readonly)
+    assert DepsPolicy.parse("ro") == .Some(.Readonly)
+    assert DepsPolicy.parse("off") == .Some(.None)
+
+    assert SlotState.parse("warm") == .Warm
+    assert SlotState.parse("leased") == .Leased
+    assert SlotState.parse("dirty") == .Dirty
+    assert SlotState.parse("other") == .Broken
+
+    assert TxState.parse("active") == .Active
+    assert TxState.parse("parked") == .Parked
+    assert TxState.as_str(.Parked) == "parked"
+    assert TxState.is_live(.Active)
+    assert TxState.is_live(.Verifying)
+    assert TxState.is_live(.Landing)
+    assert !TxState.is_live(.Parked)
+    assert !TxState.is_live(.Landed)
+    assert !TxState.is_live(.Aborted)
+    assert !TxState.is_live(.Stale)
+
+    assert ClaimKind.parse("glob") == .Some(.Glob)
+    assert ClaimMode.parse("read-dep") == .Some(.ReadDep)
+    assert LandMode.parse("apply-working-tree") == .Some(.ApplyWorkingTree)
+
+    assert ErrorCode.exit_code(.InvalidInput) == 2i32
+    assert ErrorCode.exit_code(.PathRejected) == 2i32
+    assert ErrorCode.exit_code(.NotFound) == 2i32
+    assert ErrorCode.exit_code(.MissingEvidence) == 2i32
+    assert ErrorCode.exit_code(.OverlapConflict) == 3i32
+    assert ErrorCode.exit_code(.Conflict) == 3i32
+    assert ErrorCode.exit_code(.DirtyTarget) == 3i32
+    assert ErrorCode.exit_code(.NotAGitRepo) == 4i32
+    assert ErrorCode.exit_code(.UnsupportedEnvironment) == 4i32
+    assert ErrorCode.exit_code(.GitError) == 1i32
+    assert ErrorCode.exit_code(.StorageError) == 1i32
+    assert ErrorCode.exit_code(.IoError) == 1i32
+}
+
+test "canonical JSON envelopes and list codecs" {
+    let ok_env = encode_ok("probe", "{\"warmSlots\":2}")
+    assert ok_env == "{\"schemaVersion\":\"1.0\",\"ok\":true,\"command\":\"probe\",\"data\":{\"warmSlots\":2}}"
+
+    let err_env = encode_err(.OverlapConflict, "path \"a\" collided\n", "{\"tx\":\"tx-1\"}")
+    assert err_env == "{\"schemaVersion\":\"1.0\",\"ok\":false,\"error\":{\"code\":\"overlap_conflict\",\"message\":\"path \\\"a\\\" collided\\n\",\"details\":{\"tx\":\"tx-1\"}}}"
+
+    let strs: Vec<str> = []
+    strs.push("src/lib.rs")
+    strs.push("a\"b\\c")
+    let strs_json = encode_str_list_json(strs)
+    let back = decode_str_list_json(strs_json)
+    assert back.len() == 2u64
+    assert back[0u64] == "src/lib.rs"
+    assert back[1u64] == "a\"b\\c"
+
+    let evs: Vec<VerificationEvidence> = []
+    evs.push(VerificationEvidence {
+        check: "unit"
+        command: .Some("cargo test")
+        exit_code: 0i32
+        digest: .Some("deadbeef")
+        tree_hash: .None
+        verified_at: 1700000000i64
+    })
+    let ev_json = encode_evidence_list_json(evs)
+    let ev_back = decode_evidence_list_json(ev_json)
+    assert ev_back.len() == 1u64
+    assert ev_back[0u64].check == "unit"
+    assert ev_back[0u64].command == .Some("cargo test")
+    assert ev_back[0u64].exit_code == 0i32
+    assert ev_back[0u64].digest == .Some("deadbeef")
+    assert ev_back[0u64].tree_hash == .None
+    assert ev_back[0u64].verified_at == 1700000000i64
+}
+
+test "validate_id accepts safe IDs and rejects unsafe ones" {
+    let ok1 = validate_id("tx_id", "tx-abc_123.v1")?
+    assert ok1 == "tx-abc_123.v1"
+
+    let r1 = validate_id("tx_id", "") catch { SpaceError => "err" }
+    assert r1 == "err"
+    let r2 = validate_id("tx_id", "-leading") catch { SpaceError => "err" }
+    assert r2 == "err"
+    let r3 = validate_id("tx_id", "a..b") catch { SpaceError => "err" }
+    assert r3 == "err"
+    let r4 = validate_id("tx_id", "ref.lock") catch { SpaceError => "err" }
+    assert r4 == "err"
+    let r5 = validate_id("tx_id", "has space") catch { SpaceError => "err" }
+    assert r5 == "err"
+    let r6 = validate_id("tx_id", "a/b") catch { SpaceError => "err" }
+    assert r6 == "err"
+}
+
+test "normalize_target_ref handles short and full refs and rejects unsafe names" {
+    assert normalize_target_ref("main")? == "refs/heads/main"
+    assert normalize_target_ref("feat/blood-port")? == "refs/heads/feat/blood-port"
+    assert normalize_target_ref("refs/heads/kite-space/integration")? == "refs/heads/kite-space/integration"
+
+    let e1 = normalize_target_ref("-bad") catch { SpaceError => "err" }
+    assert e1 == "err"
+    let e2 = normalize_target_ref("a..b") catch { SpaceError => "err" }
+    assert e2 == "err"
+    let e3 = normalize_target_ref("a//b") catch { SpaceError => "err" }
+    assert e3 == "err"
+    let e4 = normalize_target_ref("refs/heads/x.lock") catch { SpaceError => "err" }
+    assert e4 == "err"
+    let e5 = normalize_target_ref("main@{0}") catch { SpaceError => "err" }
+    assert e5 == "err"
+    let e6 = normalize_target_ref("feat/") catch { SpaceError => "err" }
+    assert e6 == "err"
+    let e7 = normalize_target_ref("a\\b") catch { SpaceError => "err" }
+    assert e7 == "err"
+}
+
+test "normalize_rel_path blocks traversal, absolutes, NUL, and .git" {
+    assert normalize_rel_path("./src\\core\\types.blood")? == "src/core/types.blood"
+    assert normalize_rel_path("a//b/./c.rs")? == "a/b/c.rs"
+
+    let e1 = normalize_rel_path("../secret") catch { SpaceError => "err" }
+    assert e1 == "err"
+    let e2 = normalize_rel_path("src/../../etc/passwd") catch { SpaceError => "err" }
+    assert e2 == "err"
+    let e3 = normalize_rel_path("/etc/passwd") catch { SpaceError => "err" }
+    assert e3 == "err"
+    let e4 = normalize_rel_path("C:/Windows/System32") catch { SpaceError => "err" }
+    assert e4 == "err"
+    let e5 = normalize_rel_path(".git/config") catch { SpaceError => "err" }
+    assert e5 == "err"
+    let e6 = normalize_rel_path("sub/.git/HEAD") catch { SpaceError => "err" }
+    assert e6 == "err"
+    let e7 = normalize_rel_path(".") catch { SpaceError => "err" }
+    assert e7 == "err"
+    let e8 = normalize_rel_path("bad\u{0}name") catch { SpaceError => "err" }
+    assert e8 == "err"
+}
+
+test "glob_matches supports exact, *, **, and ?" {
+    assert glob_matches("src/lib.rs", "src/lib.rs")
+    assert glob_matches("src/**", "src")
+    assert glob_matches("src/**", "src/core/types.rs")
+    assert !glob_matches("src/**", "src2/lib.rs")
+    assert glob_matches("src/*.rs", "src/main.rs")
+    assert glob_matches("file?.txt", "file1.txt")
+    assert !glob_matches("file?.txt", "file12.txt")
+}
+
+test "radar estimate_tokens, formatting, overlap warning, and budget truncation" {
+    assert estimate_tokens("") == 0u64
+    assert estimate_tokens("a") == 1u64
+    assert estimate_tokens("abcd") == 1u64
+    assert estimate_tokens("abcde") == 2u64
+    assert truncate_chars("hello world", 5u64) == "hello..."
+    assert truncate_chars("short", 10u64) == "short"
+
+    let empty_txs: Vec<RadarTxInput> = []
+    let empty_claims: Vec<ClaimRecord> = []
+    let snap0 = format_radar(0i64, empty_txs, empty_claims, .None, .None, .None)
+    assert snap0.peers.is_empty()
+    assert !snap0.truncated
+    assert snap0.compact_text.contains("(no active sibling transactions)")
+
+    let txs: Vec<RadarTxInput> = []
+    let t1_files: Vec<str> = []
+    t1_files.push("src/store.rs")
+    let t1_deltas: Vec<str> = []
+    t1_deltas.push("pub fn open()")
+    txs.push(RadarTxInput {
+        tx_id: "tx-a"
+        agent_id: "agent-a"
+        role: .Some("backend")
+        intent: "implement store"
+        state: .Active
+        touched_files: t1_files
+        public_deltas: t1_deltas
+    })
+    let t2_files: Vec<str> = []
+    t2_files.push("src/store.rs")
+    txs.push(RadarTxInput {
+        tx_id: "tx-b"
+        agent_id: "agent-b"
+        role: .None
+        intent: "refactor store queries and caching"
+        state: .Verifying
+        touched_files: t2_files
+        public_deltas: []
+    })
+
+    let snap1 = format_radar(7i64, txs, empty_claims, .Some("tx-a"), .None, .Some(250u64))
+    assert snap1.latest_seq == 7i64
+    assert snap1.peers.len() == 1u64
+    assert snap1.peers[0u64].tx_id == "tx-b"
+    assert snap1.peers[0u64].overlap_warning
+    assert snap1.compact_text.contains("[OVERLAP]")
+
+    // Tight budget truncates
+    let txs_many: Vec<RadarTxInput> = []
+    let idx: u64 = 0u64
+    while idx < 10u64 {
+        txs_many.push(RadarTxInput {
+            tx_id: "tx-${idx}"
+            agent_id: "agent-${idx}"
+            role: .Some("worker")
+            intent: "doing a fairly long task description to exceed the tiny token budget"
+            state: .Active
+            touched_files: []
+            public_deltas: []
+        })
+        idx += 1u64
+    }
+    let snap_trunc = format_radar(12i64, txs_many, empty_claims, .None, .None, .Some(50u64))
+    assert snap_trunc.truncated
+    assert snap_trunc.compact_text.contains("truncated to token budget")
+}
+
+test "detect_overlaps computes none, advisory, conflict_likely, contract and base drift" {
+    let claims: Vec<ClaimRecord> = []
+    claims.push(ClaimRecord {
+        claim_id: "c1"
+        tx_id: "tx-peer"
+        kind: .Glob
+        target: "src/**"
+        mode: .ReadDep
+        note: .None
+        created_at: 1i64
+        expires_at: .None
+    })
+    let peer_txs: Vec<OverlapTxInput> = []
+    peer_txs.push(OverlapTxInput {
+        tx_id: "tx-peer"
+        agent_id: "peer"
+        touched_files: []
+        public_deltas: ["fn SpaceStore.open()"]
+    })
+
+    let my_touched: Vec<str> = []
+    my_touched.push("src/lib.rs")
+    let my_claims: Vec<ClaimRecord> = []
+    let empty_str: Vec<str> = []
+
+    // ReadDep glob match without write conflict -> advisory
+    let r_adv = detect_overlaps("tx-me", my_touched, empty_str, my_claims, peer_txs, claims, empty_str, false)
+    assert r_adv.severity == .Advisory
+    assert r_adv.path_overlaps.len() == 1u64
+
+    // Contract overlap via public_delta -> conflict_likely
+    let my_read: Vec<ClaimRecord> = []
+    my_read.push(ClaimRecord {
+        claim_id: "c2"
+        tx_id: "tx-me"
+        kind: .Symbol
+        target: "SpaceStore.open"
+        mode: .ReadDep
+        note: .None
+        created_at: 1i64
+        expires_at: .None
+    })
+    let r_ctr = detect_overlaps("tx-me", empty_str, empty_str, my_read, peer_txs, empty_str.map { _ => ClaimRecord { claim_id: "", tx_id: "", kind: .Path, target: "", mode: .Write, note: .None, created_at: 0i64, expires_at: .None } }, empty_str, false)
+    assert r_ctr.severity == .ConflictLikely
+    assert r_ctr.contract_overlaps.len() == 1u64
+
+    // Base drift -> conflict_likely
+    let drift: Vec<str> = []
+    drift.push("src/lib.rs")
+    let r_drift = detect_overlaps("tx-me", my_touched, empty_str, my_claims, [], [], drift, false)
+    assert r_drift.severity == .ConflictLikely
+    assert r_drift.base_drift.len() == 1u64
+}
+
+test "parse_space_config parses workspace, ports, and verify sections" {
+    let toml = "# comment line\n[workspace]\nstrategy = \"warm-pool\"\ndeps = 'readonly'\ntarget_ref = \"refs/heads/main\"\nmax_radar_tokens = 180 # inline\n\n[ports]\napi = 3000\nweb = 5173\n\n[verify]\nunit = \"cargo test\"\nlint = \"cargo clippy\"\n"
+    let cfg = parse_space_config(toml)
+    assert cfg.workspace.default_strategy == .Some(.WarmPool)
+    assert cfg.workspace.deps_policy == .Some(.Readonly)
+    assert cfg.workspace.target_ref == .Some("refs/heads/main")
+    assert cfg.workspace.max_radar_tokens == .Some(180u64)
+    assert cfg.ports.len() == 2u64
+    assert cfg.ports[0u64].name == "api"
+    assert cfg.ports[0u64].port == 3000u64
+    assert cfg.ports[1u64].name == "web"
+    assert cfg.ports[1u64].port == 5173u64
+    assert cfg.verify.len() == 2u64
+    assert cfg.verify[0u64].name == "unit"
+    assert cfg.verify[0u64].command == "cargo test"
+    assert cfg.verify[1u64].name == "lint"
+    assert cfg.verify[1u64].command == "cargo clippy"
+}

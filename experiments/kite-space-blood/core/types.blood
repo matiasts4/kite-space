@@ -1,0 +1,583 @@
+namespace kite_space.core
+
+pub const SCHEMA_VERSION: str = "1.0"
+pub const DEFAULT_INTEGRATION_REF: str = "refs/heads/kite-space/integration"
+pub const DEFAULT_RADAR_MAX_TOKENS: u64 = 250u64
+pub const DEFAULT_INSPECT_MAX_BYTES: u64 = 16384u64
+pub const DEFAULT_STALE_SECS: i64 = 3600i64
+
+// Deterministic CLI exit codes defined in SPEC.md section 7.
+pub const EXIT_OK: i32 = 0i32
+pub const EXIT_INTERNAL: i32 = 1i32
+pub const EXIT_INVALID_INPUT: i32 = 2i32
+pub const EXIT_CONFLICT: i32 = 3i32
+pub const EXIT_UNSUPPORTED_ENV: i32 = 4i32
+
+@derive(Copy, Eq, Show)
+pub enum Strategy {
+    CowReflink
+    Overlayfs
+    WarmPool
+    PlainWorktree
+}
+
+pub fn Strategy.as_str(s: Strategy) -> str {
+    match s {
+        .CowReflink => "cow-reflink"
+        .Overlayfs => "overlayfs"
+        .WarmPool => "warm-pool"
+        .PlainWorktree => "plain-worktree"
+    }
+}
+
+pub fn Strategy.parse_opt(raw: str) -> Option<Strategy> {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    match lower {
+        "cow" | "cow-reflink" | "reflink" => .Some(.CowReflink)
+        "overlay" | "overlayfs" => .Some(.Overlayfs)
+        "warm" | "warm-pool" | "pool" => .Some(.WarmPool)
+        "plain" | "plain-worktree" | "worktree" => .Some(.PlainWorktree)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DepsPolicy {
+    Auto
+    Readonly
+    None
+}
+
+pub fn DepsPolicy.as_str(p: DepsPolicy) -> str {
+    match p {
+        .Auto => "auto"
+        .Readonly => "readonly"
+        .None => "none"
+    }
+}
+
+pub fn DepsPolicy.parse(raw: str) -> Option<DepsPolicy> {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    match lower {
+        "auto" => .Some(.Auto)
+        "readonly" | "ro" => .Some(.Readonly)
+        "none" | "off" => .Some(.None)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SlotState {
+    Warm
+    Leased
+    Dirty
+    Broken
+}
+
+pub fn SlotState.as_str(s: SlotState) -> str {
+    match s {
+        .Warm => "warm"
+        .Leased => "leased"
+        .Dirty => "dirty"
+        .Broken => "broken"
+    }
+}
+
+pub fn SlotState.parse(raw: str) -> SlotState {
+    match raw {
+        "warm" => .Warm
+        "leased" => .Leased
+        "dirty" => .Dirty
+        _ => .Broken
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum TxState {
+    Active
+    Verifying
+    Landing
+    Landed
+    Aborted
+    Stale
+    Parked
+}
+
+pub fn TxState.as_str(s: TxState) -> str {
+    match s {
+        .Active => "active"
+        .Verifying => "verifying"
+        .Landing => "landing"
+        .Landed => "landed"
+        .Aborted => "aborted"
+        .Stale => "stale"
+        .Parked => "parked"
+    }
+}
+
+pub fn TxState.parse(raw: str) -> TxState {
+    match raw {
+        "active" => .Active
+        "verifying" => .Verifying
+        "landing" => .Landing
+        "landed" => .Landed
+        "aborted" => .Aborted
+        "parked" => .Parked
+        _ => .Stale
+    }
+}
+
+pub fn TxState.is_live(s: TxState) -> bool {
+    match s {
+        .Active | .Verifying | .Landing => true
+        _ => false
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ClaimKind {
+    Path
+    Glob
+    Symbol
+}
+
+pub fn ClaimKind.as_str(k: ClaimKind) -> str {
+    match k {
+        .Path => "path"
+        .Glob => "glob"
+        .Symbol => "symbol"
+    }
+}
+
+pub fn ClaimKind.parse(raw: str) -> Option<ClaimKind> {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    match lower {
+        "path" => .Some(.Path)
+        "glob" => .Some(.Glob)
+        "symbol" => .Some(.Symbol)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ClaimMode {
+    Write
+    ReadDep
+    Contract
+}
+
+pub fn ClaimMode.as_str(m: ClaimMode) -> str {
+    match m {
+        .Write => "write"
+        .ReadDep => "read_dep"
+        .Contract => "contract"
+    }
+}
+
+pub fn ClaimMode.parse(raw: str) -> Option<ClaimMode> {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    match lower {
+        "write" => .Some(.Write)
+        "read_dep" | "read-dep" => .Some(.ReadDep)
+        "contract" => .Some(.Contract)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum LandMode {
+    RefCommit
+    ApplyWorkingTree
+}
+
+pub fn LandMode.as_str(m: LandMode) -> str {
+    match m {
+        .RefCommit => "ref-commit"
+        .ApplyWorkingTree => "apply-working-tree"
+    }
+}
+
+pub fn LandMode.parse(raw: str) -> Option<LandMode> {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    match lower {
+        "ref-commit" | "ref_commit" | "ref" => .Some(.RefCommit)
+        "apply-working-tree" | "apply_working_tree" | "working-tree" | "apply" => .Some(.ApplyWorkingTree)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum OverlapSeverity {
+    None
+    Advisory
+    ConflictLikely
+}
+
+pub fn OverlapSeverity.as_str(s: OverlapSeverity) -> str {
+    match s {
+        .None => "none"
+        .Advisory => "advisory"
+        .ConflictLikely => "conflict_likely"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ErrorCode {
+    InvalidInput
+    PathRejected
+    NotAGitRepo
+    UnsupportedEnvironment
+    NotFound
+    Conflict
+    OverlapConflict
+    MissingEvidence
+    DirtyTarget
+    GitError
+    StorageError
+    IoError
+}
+
+pub fn ErrorCode.as_str(c: ErrorCode) -> str {
+    match c {
+        .InvalidInput => "invalid_input"
+        .PathRejected => "path_rejected"
+        .NotAGitRepo => "not_a_git_repo"
+        .UnsupportedEnvironment => "unsupported_environment"
+        .NotFound => "not_found"
+        .Conflict => "conflict"
+        .OverlapConflict => "overlap_conflict"
+        .MissingEvidence => "missing_evidence"
+        .DirtyTarget => "dirty_target"
+        .GitError => "git_error"
+        .StorageError => "storage_error"
+        .IoError => "io_error"
+    }
+}
+
+pub fn ErrorCode.exit_code(c: ErrorCode) -> i32 {
+    match c {
+        .InvalidInput | .PathRejected | .MissingEvidence | .NotFound => EXIT_INVALID_INPUT
+        .Conflict | .OverlapConflict | .DirtyTarget => EXIT_CONFLICT
+        .NotAGitRepo | .UnsupportedEnvironment => EXIT_UNSUPPORTED_ENV
+        .GitError | .StorageError | .IoError => EXIT_INTERNAL
+    }
+}
+
+@derive(Eq, Show)
+pub struct SpaceError {
+    pub code: ErrorCode
+    pub message: str
+}
+
+pub fn SpaceError.invalid(msg: str) -> SpaceError {
+    SpaceError { code: .InvalidInput, message: msg.clone() }
+}
+
+pub fn SpaceError.path_rejected(msg: str) -> SpaceError {
+    SpaceError { code: .PathRejected, message: msg.clone() }
+}
+
+pub fn SpaceError.not_found(msg: str) -> SpaceError {
+    SpaceError { code: .NotFound, message: msg.clone() }
+}
+
+pub fn SpaceError.storage(msg: str) -> SpaceError {
+    SpaceError { code: .StorageError, message: msg.clone() }
+}
+
+pub fn SpaceError.exit_code(e: SpaceError) -> i32 {
+    e.code.exit_code()
+}
+
+pub struct ProbeInfo {
+    pub repo_root: str
+    pub git_common_dir: str
+    pub state_dir: str
+    pub os: str
+    pub filesystem: str
+    pub git_version: str
+    pub recommended_strategy: Strategy
+    pub available_strategies: Vec<Strategy>
+    pub package_managers: Vec<str>
+    pub shared_cargo_target_dir: Option<str>
+    pub warm_slots: u64
+    pub active_transactions: u64
+}
+
+pub struct SlotRecord {
+    pub slot_id: str
+    pub path: str
+    pub strategy: Strategy
+    pub state: SlotState
+    pub base_sha: Option<str>
+    pub dep_fingerprint: Option<str>
+    pub sparse_hash: Option<str>
+    pub last_used_at: i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VerificationEvidence {
+    pub check: str
+    pub command: Option<str> = .None
+    pub exit_code: i32
+    pub digest: Option<str> = .None
+    pub tree_hash: Option<str> = .None
+    pub verified_at: i64
+}
+
+pub struct ClaimRecord {
+    pub claim_id: str
+    pub tx_id: str
+    pub kind: ClaimKind
+    pub target: str
+    pub mode: ClaimMode
+    pub note: Option<str>
+    pub created_at: i64
+    pub expires_at: Option<i64>
+}
+
+pub struct TransactionRecord {
+    pub schema_version: str
+    pub tx_id: str
+    pub slot_id: Option<str>
+    pub workspace_path: Option<str>
+    pub agent_id: str
+    pub role: Option<str>
+    pub intent: str
+    pub base_sha: str
+    pub target_ref: str
+    pub strategy: Strategy
+    pub state: TxState
+    pub touched_files: Vec<str>
+    pub public_deltas: Vec<str>
+    pub evidence: Vec<VerificationEvidence>
+    pub landed_sha: Option<str>
+    pub heartbeat_at: i64
+    pub created_at: i64
+    pub updated_at: i64
+}
+
+pub struct RadarPeer {
+    pub tx_id: str
+    pub agent_id: str
+    pub role: Option<str>
+    pub intent: str
+    pub state: TxState
+    pub claims: Vec<str>
+    pub touched_count: u64
+    pub top_paths: Vec<str>
+    pub public_deltas: Vec<str>
+    pub overlap_warning: bool
+}
+
+pub struct RadarSnapshot {
+    pub latest_seq: i64
+    pub estimated_tokens: u64
+    pub truncated: bool
+    pub compact_text: str
+    pub peers: Vec<RadarPeer>
+}
+
+pub struct PathOverlap {
+    pub path: str
+    pub peer_tx_id: str
+    pub peer_agent_id: str
+    pub source: str
+}
+
+pub struct ContractOverlap {
+    pub target: str
+    pub peer_tx_id: str
+    pub peer_agent_id: str
+    pub reason: str
+}
+
+pub struct OverlapReport {
+    pub tx_id: str
+    pub severity: OverlapSeverity
+    pub path_overlaps: Vec<PathOverlap>
+    pub contract_overlaps: Vec<ContractOverlap>
+    pub base_drift: Vec<str>
+    pub symbol_conflicts: Vec<str>
+}
+
+// Escapes a string as a JSON string literal (including surrounding quotes).
+pub fn json_quote(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 2u64)
+    out.push_byte(34u8) // '"'
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            let hex = "0123456789abcdef"
+            let hi = (b >> 4u8).to_u64()
+            let lo = (b & 15u8).to_u64()
+            out.push_str("\\u00")
+            out.push_byte(hex.byte(hi))
+            out.push_byte(hex.byte(lo))
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.push_byte(34u8)
+    let res = std.bytes.Bytes.into_str(move out) catch { Malformed => "\"\"" }
+    res
+}
+
+// Canonical SPEC.md v1.0 success envelope:
+// {"schemaVersion":"1.0","ok":true,"command":"...","data":{...}}
+pub fn encode_ok(command: str, data_json: str) -> str {
+    let payload = if data_json.trim_view().is_empty() { "{}" } else { data_json }
+    let out = std.bytes.Bytes.with_capacity(64u64 + command.len() + payload.len())
+    out.push_str("{\"schemaVersion\":")
+    out.push_str(json_quote(SCHEMA_VERSION))
+    out.push_str(",\"ok\":true,\"command\":")
+    out.push_str(json_quote(command))
+    out.push_str(",\"data\":")
+    out.push_str(payload)
+    out.push_str("}")
+    std.bytes.Bytes.into_str(move out) catch { Malformed => "{\"schemaVersion\":\"1.0\",\"ok\":true}" }
+}
+
+// Canonical SPEC.md v1.0 error envelope:
+// {"schemaVersion":"1.0","ok":false,"error":{"code":"...","message":"...","details":{...}}}
+pub fn encode_err(code: ErrorCode, message: str, details_json: str) -> str {
+    let details = if details_json.trim_view().is_empty() { "{}" } else { details_json }
+    let out = std.bytes.Bytes.with_capacity(80u64 + message.len() + details.len())
+    out.push_str("{\"schemaVersion\":")
+    out.push_str(json_quote(SCHEMA_VERSION))
+    out.push_str(",\"ok\":false,\"error\":{\"code\":")
+    out.push_str(json_quote(code.as_str()))
+    out.push_str(",\"message\":")
+    out.push_str(json_quote(message))
+    out.push_str(",\"details\":")
+    out.push_str(details)
+    out.push_str("}}")
+    std.bytes.Bytes.into_str(move out) catch { Malformed => "{\"schemaVersion\":\"1.0\",\"ok\":false}" }
+}
+
+pub fn encode_str_list_json(items: [str]) -> str {
+    let out = std.bytes.Bytes.with_capacity(16u64 + items.len() * 12u64)
+    out.push_byte(91u8) // '['
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 {
+            out.push_byte(44u8) // ','
+        }
+        out.push_str(json_quote(items[i]))
+        i += 1u64
+    }
+    out.push_byte(93u8) // ']'
+    std.bytes.Bytes.into_str(move out) catch { Malformed => "[]" }
+}
+
+pub fn decode_str_list_json(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parsed = std.json.Value.parse(raw) catch { std.json.Bad => return out }
+    match parsed {
+        .List { items } => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                if items[i].as_str_view() is .Some(s) {
+                    out.push(s.to_owned())
+                }
+                i += 1u64
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+pub fn encode_evidence_list_json(items: [VerificationEvidence]) -> str {
+    let out = std.bytes.Bytes.with_capacity(16u64 + items.len() * 64u64)
+    out.push_byte(91u8)
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        let ev = items[i]
+        out.push_str("{\"check\":")
+        out.push_str(json_quote(ev.check))
+        if ev.command is .Some(cmd) {
+            out.push_str(",\"command\":")
+            out.push_str(json_quote(cmd))
+        }
+        out.push_str(",\"exitCode\":")
+        out.push_i64(ev.exit_code.to_i64())
+        if ev.digest is .Some(dg) {
+            out.push_str(",\"digest\":")
+            out.push_str(json_quote(dg))
+        }
+        if ev.tree_hash is .Some(th) {
+            out.push_str(",\"treeHash\":")
+            out.push_str(json_quote(th))
+        }
+        out.push_str(",\"verifiedAt\":")
+        out.push_i64(ev.verified_at)
+        out.push_byte(125u8)
+        i += 1u64
+    }
+    out.push_byte(93u8)
+    std.bytes.Bytes.into_str(move out) catch { Malformed => "[]" }
+}
+
+pub fn decode_evidence_list_json(raw: str) -> Vec<VerificationEvidence> {
+    let out: Vec<VerificationEvidence> = []
+    let parsed = std.json.Value.parse(raw) catch { std.json.Bad => return out }
+    match parsed {
+        .List { items } => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                let it = items[i]
+                let check_val = if it.get_view("check") is .Some(cv) {
+                    if cv.as_str_view() is .Some(cs) { cs.to_owned() } else { "" }
+                } else { "" }
+                let cmd_val: Option<str> = if it.get_view("command") is .Some(v) {
+                    if v.as_str_view() is .Some(s) { .Some(s.to_owned()) } else { .None }
+                } else { .None }
+                let exit_val: i32 = if it.get_view("exitCode") is .Some(v) {
+                    if v.as_i64() is .Some(n) { n.to_i32() } else { 0i32 }
+                } else { 0i32 }
+                let digest_val: Option<str> = if it.get_view("digest") is .Some(v) {
+                    if v.as_str_view() is .Some(s) { .Some(s.to_owned()) } else { .None }
+                } else { .None }
+                let tree_val: Option<str> = if it.get_view("treeHash") is .Some(v) {
+                    if v.as_str_view() is .Some(s) { .Some(s.to_owned()) } else { .None }
+                } else { .None }
+                let verified_val: i64 = if it.get_view("verifiedAt") is .Some(v) {
+                    if v.as_i64() is .Some(n) { n } else { 0i64 }
+                } else { 0i64 }
+                if !check_val.is_empty() {
+                    out.push(VerificationEvidence {
+                        check: check_val
+                        command: cmd_val
+                        exit_code: exit_val
+                        digest: digest_val
+                        tree_hash: tree_val
+                        verified_at: verified_val
+                    })
+                }
+                i += 1u64
+            }
+        }
+        _ => {}
+    }
+    out
+}

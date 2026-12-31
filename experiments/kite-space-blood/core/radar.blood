@@ -1,0 +1,279 @@
+namespace kite_space.core
+
+// Exact parity with Rust: text.chars().count().div_ceil(4)
+pub fn estimate_tokens(text: str) -> u64 {
+    let count: u64 = 0u64
+    let at: u64 = 0u64
+    while at < text.len() {
+        let dec = std.text.decode_char(text, at)
+        count += 1u64
+        let step = if dec.len == 0u64 { 1u64 } else { dec.len }
+        at += step
+    }
+    if count == 0u64 {
+        0u64
+    } else {
+        (count + 3u64) / 4u64
+    }
+}
+
+// Truncates a string to at most max_chars Unicode scalar values, appending "..." if truncated.
+pub fn truncate_chars(text: str, max_chars: u64) -> str {
+    let at: u64 = 0u64
+    let count: u64 = 0u64
+    let cut_byte: u64 = text.len()
+    while at < text.len() {
+        if count == max_chars {
+            cut_byte = at
+            let prefix: view str = text[0u64..cut_byte]
+            return "${prefix}..."
+        }
+        let dec = std.text.decode_char(text, at)
+        count += 1u64
+        let step = if dec.len == 0u64 { 1u64 } else { dec.len }
+        at += step
+    }
+    text.clone()
+}
+
+pub struct RadarTxInput {
+    pub tx_id: str
+    pub agent_id: str
+    pub role: Option<str>
+    pub intent: str
+    pub state: TxState
+    pub touched_files: Vec<str>
+    pub public_deltas: Vec<str>
+}
+
+priv fn has_peer_overlap_radar(
+    self_paths: [str],
+    self_claims: [ClaimRecord],
+    peer_touched: [str],
+    peer_claims: [ClaimRecord],
+) -> bool {
+    let i: u64 = 0u64
+    while i < self_paths.len() {
+        let p = self_paths[i]
+        let j: u64 = 0u64
+        while j < peer_touched.len() {
+            if peer_touched[j] == p {
+                return true
+            }
+            j += 1u64
+        }
+        let k: u64 = 0u64
+        while k < peer_claims.len() {
+            let pc = peer_claims[k]
+            let hit = match pc.kind {
+                .Path => pc.target == p
+                .Glob => glob_matches(pc.target, p)
+                .Symbol => false
+            }
+            if hit {
+                return true
+            }
+            k += 1u64
+        }
+        i += 1u64
+    }
+    let m: u64 = 0u64
+    while m < self_claims.len() {
+        let mc = self_claims[m]
+        let n: u64 = 0u64
+        while n < peer_claims.len() {
+            let pc = peer_claims[n]
+            if mc.target == pc.target || glob_matches(mc.target, pc.target) || glob_matches(pc.target, mc.target) {
+                return true
+            }
+            n += 1u64
+        }
+        m += 1u64
+    }
+    false
+}
+
+priv fn claims_for_tx(all_claims: [ClaimRecord], tx_id: str) -> Vec<ClaimRecord> {
+    let out: Vec<ClaimRecord> = []
+    let i: u64 = 0u64
+    while i < all_claims.len() {
+        if all_claims[i].tx_id == tx_id {
+            out.push(all_claims[i].clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn contains_str(list: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+// Level 0 — Deterministic Ambient Radar formatter enforcing max_tokens budget (default 250).
+pub fn format_radar(
+    latest_seq: i64,
+    live_txs: [RadarTxInput],
+    live_claims: [ClaimRecord],
+    exclude_tx: Option<str>,
+    changed_tx_ids: Option<[str]>,
+    max_tokens: Option<u64>,
+) -> RadarSnapshot {
+    let raw_budget = if max_tokens is .Some(m) { m } else { DEFAULT_RADAR_MAX_TOKENS }
+    let budget_tokens = if raw_budget < 40u64 { 40u64 } else { raw_budget }
+
+    // Collect self paths/claims when exclude_tx is provided.
+    let self_paths: Vec<str> = []
+    let self_claims: Vec<ClaimRecord> = []
+    if exclude_tx is .Some(ex) {
+        let si: u64 = 0u64
+        while si < live_txs.len() {
+            if live_txs[si].tx_id == ex {
+                let ti: u64 = 0u64
+                while ti < live_txs[si].touched_files.len() {
+                    let tp = live_txs[si].touched_files[ti]
+                    if !contains_str(self_paths, tp) {
+                        self_paths.push(tp.clone())
+                    }
+                    ti += 1u64
+                }
+            }
+            si += 1u64
+        }
+        let ex_claims = claims_for_tx(live_claims, ex)
+        let ci: u64 = 0u64
+        while ci < ex_claims.len() {
+            let c = ex_claims[ci]
+            if c.kind == .Path && !contains_str(self_paths, c.target) {
+                self_paths.push(c.target.clone())
+            }
+            self_claims.push(c.clone())
+            ci += 1u64
+        }
+    }
+
+    let peers: Vec<RadarPeer> = []
+    let header = "[kite-space radar seq=${latest_seq}]"
+    let used_tokens = estimate_tokens(header)
+    let lines: Vec<str> = []
+    lines.push(header)
+    let truncated = false
+
+    let i: u64 = 0u64
+    while i < live_txs.len() {
+        let tx = live_txs[i]
+        let skip = false
+        if exclude_tx is .Some(ex) {
+            if ex == tx.tx_id {
+                skip = true
+            }
+        }
+        if !skip {
+            if changed_tx_ids is .Some(changed) {
+                if !contains_str(changed, tx.tx_id) {
+                    skip = true
+                }
+            }
+        }
+
+        if !skip {
+            let tx_claims = claims_for_tx(live_claims, tx.tx_id)
+            let claim_labels: Vec<str> = []
+            let ck: u64 = 0u64
+            while ck < tx_claims.len() && ck < 4u64 {
+                let c = tx_claims[ck]
+                let ms = c.mode.as_str()
+                claim_labels.push("${ms}:${c.target}")
+                ck += 1u64
+            }
+
+            let top_paths: Vec<str> = []
+            let pk: u64 = 0u64
+            while pk < tx.touched_files.len() && pk < 4u64 {
+                top_paths.push(tx.touched_files[pk].clone())
+                pk += 1u64
+            }
+
+            let short_intent = truncate_chars(tx.intent, 72u64)
+            let overlap_warning = has_peer_overlap_radar(self_paths, self_claims, tx.touched_files, tx_claims)
+
+            let role_tag = if tx.role is .Some(r) { "/${r}" } else { "" }
+            let line = "- ${tx.tx_id} (${tx.agent_id}${role_tag}) \"${short_intent}\""
+            if !claim_labels.is_empty() {
+                let joined_claims = std.text.join(claim_labels, ",")
+                line.push(" claims=[${joined_claims}]")
+            }
+            if !tx.touched_files.is_empty() {
+                let joined_paths = std.text.join(top_paths, ",")
+                let tc = tx.touched_files.len()
+                line.push(" touched=${tc}(${joined_paths})")
+            }
+            if !tx.public_deltas.is_empty() {
+                let delta_preview: Vec<str> = []
+                let dk: u64 = 0u64
+                while dk < tx.public_deltas.len() && dk < 2u64 {
+                    delta_preview.push(tx.public_deltas[dk].clone())
+                    dk += 1u64
+                }
+                let joined_deltas = std.text.join(delta_preview, ";")
+                line.push(" deltas=[${joined_deltas}]")
+            }
+            if overlap_warning {
+                line.push(" [OVERLAP]")
+            }
+
+            let line_tokens = estimate_tokens(line)
+            if used_tokens + line_tokens + 6u64 > budget_tokens {
+                truncated = true
+                break
+            }
+            used_tokens += line_tokens
+            lines.push(line)
+
+            let peer_deltas: Vec<str> = []
+            let pdk: u64 = 0u64
+            while pdk < tx.public_deltas.len() && pdk < 4u64 {
+                peer_deltas.push(tx.public_deltas[pdk].clone())
+                pdk += 1u64
+            }
+
+            peers.push(RadarPeer {
+                tx_id: tx.tx_id.clone()
+                agent_id: tx.agent_id.clone()
+                role: tx.role.clone()
+                intent: short_intent
+                state: tx.state
+                claims: claim_labels
+                touched_count: tx.touched_files.len()
+                top_paths: top_paths
+                public_deltas: peer_deltas
+                overlap_warning: overlap_warning
+            })
+        }
+        i += 1u64
+    }
+
+    if peers.is_empty() && !truncated {
+        let empty = "(no active sibling transactions)"
+        used_tokens += estimate_tokens(empty)
+        lines.push(empty)
+    } else if truncated {
+        let note = "... (truncated to token budget; use `inspect <tx-id>`)"
+        used_tokens += estimate_tokens(note)
+        lines.push(note)
+    }
+
+    RadarSnapshot {
+        latest_seq: latest_seq
+        estimated_tokens: used_tokens
+        truncated: truncated
+        compact_text: std.text.join(lines, "\n")
+        peers: peers
+    }
+}
